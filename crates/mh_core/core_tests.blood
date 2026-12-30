@@ -1,0 +1,114 @@
+/// Unit tests for mh_core (URL norm, domain router, M3U8 parser, presets, yt-dlp expression engine).
+namespace mh_core
+
+test "normalizes bare IDs, dash-leading IDs, schemeless URLs, and rejects bad schemes" {
+    assert normalize_input_url("dQw4w9WgXcQ")? == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    assert normalize_input_url("-H0R6mmfA80")? == "https://www.youtube.com/watch?v=-H0R6mmfA80"
+    assert normalize_input_url("youtu.be/dQw4w9WgXcQ")? == "https://youtu.be/dQw4w9WgXcQ"
+    assert (try normalize_input_url("file:///etc/passwd")).is_err()
+    assert (try normalize_input_url("../secret")).is_err()
+    assert (try normalize_input_url("   ")).is_err()
+    assert redact_url("https://user:pass@rr1.googlevideo.com/videoplayback?sig=SECRET&ip=1.2.3.4#x")
+        == "https://rr1.googlevideo.com/videoplayback"
+}
+
+test "domain router resolves exact and subdomain routes in O(1)" {
+    let router = DomainRouter.new()
+    router.register(mh_types.PluginManifest {
+        id: "youtube"
+        name: "YouTube"
+        version: "0.2.0"
+        description: "test"
+        domains: ["youtube.com", "youtu.be"]
+    })
+    assert router.resolve("https://www.youtube.com/watch?v=dQw4w9WgXcQ")? == "youtube"
+    assert router.resolve("https://music.youtube.com/watch?v=dQw4w9WgXcQ")? == "youtube"
+    assert router.resolve("https://youtu.be/dQw4w9WgXcQ")? == "youtube"
+    assert (try router.resolve("https://vimeo.com/123")).is_err()
+}
+
+test "parses master and media M3U8 playlists with key, IV, and byterange" {
+    let master_txt = """
+        #EXTM3U
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="234",NAME="English",LANGUAGE="en",DEFAULT=YES,CHANNELS="2",URI="https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/index.m3u8"
+        #EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1920x1080,FRAME-RATE=30.0,CODECS="avc1.640028",AUDIO="234"
+        /api/manifest/hls_playlist/itag/270/index.m3u8
+        """
+    let parsed = parse_m3u8(master_txt, "https://manifest.googlevideo.com/api/manifest/hls_variant/master.m3u8")?
+    if parsed is .Master(m) {
+        assert m.media_tracks.len() == 1
+        assert m.media_tracks[0].is_default
+        assert m.variants.len() == 1
+        assert m.variants[0].height == .Some(1080)
+        assert m.variants[0].url == "https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/270/index.m3u8"
+    } else {
+        assert false
+    }
+
+    let media_txt = """
+        #EXTM3U
+        #EXT-X-MEDIA-SEQUENCE:4
+        #EXT-X-MAP:URI="init.mp4"
+        #EXT-X-KEY:METHOD=AES-128,URI="keys/key.bin",IV=0x000102030405060708090a0b0c0d0e0f
+        #EXT-X-BYTERANGE:1000@0
+        #EXTINF:5.0,
+        seg4.m4s
+        #EXT-X-KEY:METHOD=NONE
+        #EXT-X-BYTERANGE:500
+        #EXTINF:5.0,
+        seg5.m4s
+        #EXT-X-ENDLIST
+        """
+    let pm = parse_m3u8(media_txt, "https://cdn.example.com/hls/index.m3u8")?
+    if pm is .Media(mp) {
+        assert mp.is_endlist
+        assert mp.segments.len() == 2
+        assert mp.segments[0].sequence == 4
+        assert mp.segments[1].byte_range == .Some(HlsByteRange { length: 500, offset: 1000 })
+        assert mp.encrypted_method == .Some("AES-128")
+        assert mp.segments[1].encrypted_method.is_none()
+    } else {
+        assert false
+    }
+    assert (try parse_m3u8("#EXTM3U\n#EXTINF:5.0,\nfile:///etc/passwd\n#EXT-X-ENDLIST", "https://cdn.example.com/i.m3u8")).is_err()
+}
+
+priv fn mk_test_fmt(id: str, container: str, vc: Option<str>, ac: Option<str>, h: Option<u32>, br: u64) -> mh_types.MediaFormat {
+    mh_types.MediaFormat {
+        format_id: id.clone()
+        url: "https://example.com/$id.$container"
+        container: container.clone()
+        video_codec: vc.clone()
+        audio_codec: ac.clone()
+        width: h.map { move x => x * 16 / 9 }
+        height: h
+        fps: h.map { move _ => 30.0 }
+        bitrate_bps: .Some(br)
+        has_video: vc.is_some()
+        has_audio: ac.is_some()
+        provenance: mh_types.FormatProvenance { client_name: "TEST", client_version: "1.0", extracted_at_unix: 1 }
+    }
+}
+
+test "selector presets and yt-dlp expression engine rank accurately" {
+    let fmts: Vec<mh_types.MediaFormat> = [
+        mk_test_fmt("18", "mp4", .Some("avc1"), .Some("mp4a"), .Some(360), 500_000)
+        mk_test_fmt("136", "mp4", .Some("avc1"), .None, .Some(720), 1_500_000)
+        mk_test_fmt("137", "mp4", .Some("avc1"), .None, .Some(1080), 3_000_000)
+        mk_test_fmt("399", "mp4", .Some("av01.0.08M.08"), .None, .Some(1080), 2_000_000)
+        mk_test_fmt("140", "m4a", .None, .Some("mp4a.40.2"), .None, 128_000)
+        mk_test_fmt("251", "webm", .None, .Some("opus"), .None, 160_000)
+    ]
+    let best = select_formats(fmts, FormatPreset.Best)?
+    assert best is .VideoAndAudio { video, audio } && video.format_id == "137" && audio.format_id == "251"
+    let capped = select_formats(fmts, FormatPreset.MaxHeight { height: 720 })?
+    assert capped is .VideoAndAudio { video, .. } && video.format_id == "136"
+    let aac = select_formats_with_prefs(fmts, FormatPreset.Best, .None, .Aac, .Auto)?
+    assert aac is .VideoAndAudio { audio, .. } && audio.format_id == "140"
+    let expr_sel = select_with_expression("bestvideo[height<=720]+bestaudio/best", fmts, [], .None)?
+    assert expr_sel is .Merge { video, audio } && video.format_id == "136" && audio.format_id == "251"
+    let expr_no_av1 = select_with_expression("bestvideo[vcodec!^=av01][height<=1080]", fmts, [], .None)?
+    assert expr_no_av1 is .Single(f) && f.format_id == "137"
+    let expr_exact_ne = select_with_expression("bestvideo[vcodec!=av01.0.08M.08][height<=1080]", fmts, [], .None)?
+    assert expr_exact_ne is .Single(f2) && f2.format_id == "137"
+}

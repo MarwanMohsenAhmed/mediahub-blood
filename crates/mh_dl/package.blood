@@ -1,0 +1,15 @@
+/// Hardened downloader for MediaHub: content-keyed `.part.meta` v3 resume,
+/// HTTP 206 Content-Range validation, 403/410 URL refresh, magic-byte integrity gate,
+/// HLS VOD & live recording with AES-128-CBC decrypt, JSON3/VTT/SRT subtitles,
+/// native `mh_mux` copy-merge with automatic `ffmpeg` fallback.
+Package {
+    name: "mh_dl"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "mh_types", caps: [] }
+        Dep { name: "mh_core", caps: [] }
+        Dep { name: "mh_net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mh_mux", caps: [.Fs] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,124 @@
+/// Pluggable Proof-of-Origin (PO) token config supporting static tokens and bgutil HTTP.
+namespace mh_plugin_youtube
+
+pub const PO_TOKEN_CACHE_TTL_SECS: u64 = 6 * 60 * 60
+pub const BGUTIL_TIMEOUT_SECS: u64 = 5
+
+@derive(Copy, Eq, Show)
+pub enum PoTokenContext {
+    Player
+    Gvs
+}
+
+@derive(Eq, Show)
+pub struct PoTokenConfig {
+    pub static_token: Option<str> = .None
+    pub bgutil_url: Option<str> = .None
+}
+
+/// Picks bgutil content binding: Player -> video_id, Gvs -> visitorData (video_id fallback).
+pub fn content_binding(ctx: PoTokenContext, video_id: str, visitor_data: Option<str>) -> str {
+    let vid = video_id.trim()
+    let visitor = (visitor_data ?? "").trim()
+    match ctx {
+        .Player => if !vid.is_empty() { vid } else if !visitor.is_empty() { visitor } else { "default" }
+        .Gvs => if !visitor.is_empty() { visitor } else if !vid.is_empty() { vid } else { "default" }
+    }
+}
+
+/// Validates bgutil provider URL: HTTPS anywhere, plaintext HTTP strictly on literal loopback.
+pub fn validate_po_token_url(raw: str) -> bool {
+    let parsed = mh_core.parse_url(raw) catch { _ => return false }
+    if parsed.scheme == "https" { return true }
+    if parsed.scheme == "http" {
+        let h = mh_core.normalize_domain(parsed.host)
+        return h == "localhost" || h == "127.0.0.1" || h == "[::1]"
+    }
+    false
+}
+
+/// Builds `/get_pot` endpoint URL preserving any query or fragment.
+pub fn bgutil_endpoint_url(base_url: str) -> str {
+    let trimmed = base_url.trim()
+    let hash_pos = trimmed.find("#") catch { std.NotFound => trimmed.len() }
+    let head: view str = trimmed[..hash_pos]
+    let frag: view str = trimmed[hash_pos..]
+    let q_pos = head.find("?") catch { std.NotFound => head.len() }
+    let base: view str = head[..q_pos]
+    let query: view str = head[q_pos..]
+    let b = base.to_owned()
+    while b.ends_with("/") {
+        let s: view str = b[..(b.len() - 1)]
+        b = s.to_owned()
+    }
+    if !b.ends_with("/get_pot") {
+        b.push("/get_pot")
+    }
+    "$b$query$frag"
+}
+
+/// Resolves a PO token from config or environment (`MH_PO_TOKEN` / `MH_PO_TOKEN_URL`).
+pub fn resolve_po_token(
+    cfg: PoTokenConfig
+    ctx: PoTokenContext
+    video_id: str
+    visitor_data: Option<str>
+    bypass_cache: bool
+) -> Option<str> needs { mh_types.HostServices, std.sys.Env } {
+    if cfg.static_token is .Some(tok) {
+        let t = tok.trim()
+        if !t.is_empty() { return .Some(t) }
+    }
+    if std.sys.Env.var("MH_PO_TOKEN") is .Some(tok) {
+        let t = tok.trim()
+        if !t.is_empty() { return .Some(t) }
+    }
+    let url_opt: Option<str> = if cfg.bgutil_url is .Some(u) {
+        .Some(u.clone())
+    } else {
+        std.sys.Env.var("MH_PO_TOKEN_URL")
+    }
+    let .Some(base_url) = url_opt else { return .None }
+    let endpoint = bgutil_endpoint_url(base_url)
+    if !validate_po_token_url(endpoint) { return .None }
+
+    let binding = content_binding(ctx, video_id, visitor_data)
+    let ctx_tag = match ctx { .Player => "player", .Gvs => "gvs" }
+    let has_visitor = !(visitor_data ?? "").trim().is_empty()
+    let should_cache = !((ctx is .Gvs) && !has_visitor)
+    let cache_key = "yt:pot:v3:$ctx_tag:$base_url:$binding"
+    if !bypass_cache && should_cache {
+        if (try mh_types.HostServices.cache_get(cache_key)).ok() is .Some(.Some(bytes)) {
+            let cached = (std.text.from_utf8_slice(bytes) ?? "").trim()
+            if !cached.is_empty() { return .Some(cached) }
+        }
+    }
+    let bypass_str = if bypass_cache { "true" } else { "false" }
+    let body = "{\"content_binding\":${json_quote(binding)},\"bypass_cache\":$bypass_str}"
+    let req = mh_types.HttpRequest.post_json(endpoint, body)
+        .with_cookies(false)
+        .with_allow_loopback(true)
+        .with_timeout_secs(BGUTIL_TIMEOUT_SECS)
+    let resp = (try mh_types.HostServices.http(req)).ok() ?? return .None
+    if resp.status < 200 || resp.status >= 300 { return .None }
+    let text = (try resp.text()).ok() ?? return .None
+    let root = (try parse_json_value(text)).ok() ?? return .None
+    let tok = walk_str(root, ["poToken"])
+        ?? walk_str(root, ["po_token"])
+        ?? walk_str(root, ["token"])
+        ?? return .None
+    let clean = tok.trim()
+    if clean.is_empty() { return .None }
+    if should_cache {
+        let _ = try mh_types.HostServices.cache_set(cache_key, std.bytes.of_str(clean), PO_TOKEN_CACHE_TTL_SECS)
+    }
+    .Some(clean)
+}
+
+/// Appends `&pot=<po_token>` without duplicating or altering existing query encoding.
+pub fn append_pot_param(raw_url: str, po_token: str) -> str {
+    let tok = po_token.trim()
+    if raw_url.is_empty() || tok.is_empty() { return raw_url.clone() }
+    if mh_core.query_param(raw_url, "pot").is_some() { return raw_url.clone() }
+    mh_core.append_query_param(raw_url, "pot", tok)
+}

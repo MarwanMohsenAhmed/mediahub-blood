@@ -1,0 +1,396 @@
+/// Format extraction, MIME/codec parsing, HLS manifest expansion, and multi-audio/DRC disambiguation.
+namespace mh_plugin_youtube
+
+/// Disambiguates duplicate format IDs (e.g. multiple dubbed audio tracks sharing an itag)
+/// by appending `-0`, `-1`, ... to colliding groups.
+pub fn disambiguate_format_ids(mut formats: Vec<mh_types.MediaFormat>) {
+    let counts: Map<str, u64> = Map.new()
+    for f in formats {
+        let cur = counts.lookup(f.format_id) ?? 0
+        counts.insert(f.format_id.clone(), cur + 1)
+    }
+    let seen: Map<str, u64> = Map.new()
+    for f in mut formats {
+        let total = counts.lookup(f.format_id) ?? 0
+        if total > 1 {
+            let idx = seen.lookup(f.format_id) ?? 0
+            seen.insert(f.format_id.clone(), idx + 1)
+            f.format_id = "${f.format_id}-$idx"
+        }
+    }
+}
+
+/// Extracts numeric YouTube `itag` from HLS URL (`.../itag/270/...` or `?itag=270`).
+pub fn extract_itag_from_url(raw_url: str) -> Option<str> {
+    if mh_core.query_param(raw_url, "itag") is .Some(v) {
+        if !v.is_empty() && all_digits(v) { return .Some(v) }
+    }
+    let parsed = mh_core.parse_url(raw_url) catch { _ => return .None }
+    let segs = mh_core.path_segments(parsed)
+    for i in 0..segs.len() {
+        if segs[i] == "itag" && i + 1 < segs.len() && all_digits(segs[i + 1]) {
+            return .Some(segs[i + 1].clone())
+        }
+    }
+    .None
+}
+
+priv fn all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn infer_hls_audio_codec(fmt_id: str) -> str {
+    match fmt_id {
+        "600" | "249" | "250" | "251" => "opus"
+        _ => "mp4a.40.2"
+    }
+}
+
+priv fn hls_audio_container(codec: str) -> str {
+    if std.text.ascii_lower_str(codec).starts_with("opus") { "webm" } else { "m4a" }
+}
+
+priv fn split_hls_codecs(codecs: Option<str>) -> (Option<str>, Option<str>) {
+    let .Some(raw) = codecs else { return (.None, .None) }
+    let video: Option<str> = .None
+    let audio: Option<str> = .None
+    for part in raw.split(",") {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        let lp = std.text.ascii_lower_str(p)
+        if lp.starts_with("mp4a") || lp.starts_with("opus") || lp.starts_with("ec-3") || lp.starts_with("ac-3") {
+            audio = .Some(p)
+        } else if video.is_none() {
+            video = .Some(p)
+        }
+    }
+    (video, audio)
+}
+
+priv fn clean_key_part(s: str) -> str {
+    s.replace("\r", " ").replace("\n", " ")
+}
+
+priv fn build_resume_key(
+    video_id: str
+    itag: u64
+    is_drc: bool
+    audio_track_id: Option<str>
+    mime: Option<str>
+) -> str {
+    let drc_s = if is_drc { "true" } else { "false" }
+    "yt:${clean_key_part(video_id)}:itag=$itag:drc=$drc_s:track=${clean_key_part(audio_track_id ?? "-")}:mime=${clean_key_part(mime ?? "-")}"
+}
+
+priv fn parse_mime_and_codecs(mime: Option<str>) -> (str, bool, Option<str>, Option<str>) {
+    let .Some(raw) = mime else { return ("mp4", false, .None, .None) }
+    let parts = raw.split(";")
+    let media_type = if parts.len() > 0 { std.text.ascii_lower_str(parts[0].trim()) } else { "" }
+    let is_audio = media_type.starts_with("audio/")
+    let slash = media_type.find("/") catch { std.NotFound => std.u64.MAX }
+    let subtype = if slash != std.u64.MAX && slash + 1 < media_type.len() {
+        let sv: view str = media_type[(slash + 1)..]
+        sv.to_owned()
+    } else {
+        "mp4"
+    }
+    let container = if is_audio && subtype == "mp4" { "m4a" } else { subtype }
+    let v_codec: Option<str> = .None
+    let a_codec: Option<str> = .None
+    for i in 1..parts.len() {
+        let t = parts[i].trim()
+        if t.starts_with("codecs=") {
+            let rv: view str = t[7..]
+            let unq = rv.to_owned().trim()
+            if unq.len() >= 2 && ((unq.starts_with("\"") && unq.ends_with("\"")) || (unq.starts_with("'") && unq.ends_with("'"))) {
+                let iv: view str = unq[1..(unq.len() - 1)]
+                unq = iv.to_owned()
+            }
+            let cs: Vec<str> = []
+            for c in unq.split(",") {
+                let ct = c.trim()
+                if !ct.is_empty() { cs.push(ct) }
+            }
+            if is_audio {
+                if cs.len() > 0 { a_codec = .Some(cs[0].clone()) }
+            } else if cs.len() >= 2 {
+                v_codec = .Some(cs[0].clone())
+                a_codec = .Some(cs[1].clone())
+            } else if cs.len() == 1 {
+                v_codec = .Some(cs[0].clone())
+            }
+        }
+    }
+    (container, is_audio, v_codec, a_codec)
+}
+
+priv fn build_format(
+    entry: std.json.Value
+    url: str
+    client: InnerTubeClient
+    extracted_at: u64
+    video_id: str
+    note: Option<str>
+) -> Option<mh_types.MediaFormat> {
+    let .Some(itag) = walk_u64(entry, ["itag"]) else { return .None }
+    let is_drc = walk_bool(entry, ["isDrc"]) ?? false
+    let format_id = if is_drc { "$itag-drc" } else { "$itag" }
+    let audio_track_id = walk_str(entry, ["audioTrack", "id"])
+    let language: Option<str> = if audio_track_id is .Some(tid) {
+        let dot = tid.find(".") catch { std.NotFound => tid.len() }
+        let lv: view str = tid[..dot]
+        let ls = lv.to_owned()
+        if ls.is_empty() { .None } else { .Some(ls) }
+    } else {
+        .None
+    }
+    let is_default_audio = walk_bool(entry, ["audioTrack", "audioIsDefault"]) ?? false
+    let mime_raw = walk_str(entry, ["mimeType"])
+    let (container, is_audio_mime, video_codec, audio_codec) = parse_mime_and_codecs(mime_raw)
+    let width: Option<u32> = walk_u64(entry, ["width"]).map { move n => n.to_u32() }
+    let height: Option<u32> = walk_u64(entry, ["height"]).map { move n => n.to_u32() }
+    let fps = walk_f64(entry, ["fps"])
+    let avg_br = walk_u64(entry, ["averageBitrate"])
+    let bitrate_bps = if avg_br.is_some() { avg_br } else { walk_u64(entry, ["bitrate"]) }
+    let audio_sample_rate: Option<u32> = walk_u64(entry, ["audioSampleRate"]).map { move n => n.to_u32() }
+    let audio_channels: Option<u8> = walk_u64(entry, ["audioChannels"]).map { move n => n.to_u8() }
+    let content_length = walk_u64(entry, ["contentLength"])
+    let quality_label: Option<str> = if walk_str(entry, ["qualityLabel"]) is .Some(q) {
+        if q.is_empty() { .None } else { .Some(q) }
+    } else {
+        .None
+    }
+    let dynamic_range: Option<str> = if walk_str(entry, ["hdrType"]) is .Some(h) {
+        if h.is_empty() { .None } else { .Some(h) }
+    } else if quality_label is .Some(q) {
+        if std.text.ascii_upper_str(q).contains("HDR") { .Some("HDR") } else { .None }
+    } else {
+        .None
+    }
+    let has_video = !is_audio_mime && (video_codec.is_some() || height.is_some())
+    let has_audio = is_audio_mime || audio_codec.is_some() || audio_channels.is_some() || audio_sample_rate.is_some()
+    let resume_key = build_resume_key(video_id, itag, is_drc, audio_track_id, mime_raw)
+    .Some(mh_types.MediaFormat {
+        format_id
+        url: url.clone()
+        container
+        mime_type: mime_raw
+        video_codec
+        audio_codec
+        width
+        height
+        fps
+        bitrate_bps
+        audio_sample_rate
+        audio_channels
+        content_length
+        dynamic_range
+        quality_label
+        has_video
+        has_audio
+        is_hls: false
+        language
+        audio_track_id
+        is_default_audio
+        is_drc
+        send_cookies: client.supports_cookies
+        resume_key: .Some(resume_key)
+        headers: [mh_types.HeaderEntry { name: "user-agent", value: client.user_agent.clone() }]
+        provenance: mh_types.FormatProvenance {
+            client_name: client.name.clone()
+            client_version: client.version.clone()
+            extracted_at_unix: extracted_at
+            direct_url: true
+            note: note.clone()
+        }
+    })
+}
+
+/// Parses direct & HLS formats from an InnerTube `/player` JSON payload.
+pub fn parse_formats(
+    root: std.json.Value
+    client: InnerTubeClient
+    extracted_at: u64
+    video_id: str
+) -> (Vec<mh_types.MediaFormat>, Vec<str>, Option<str>) fails { mh_types.PluginError } {
+    let formats: Vec<mh_types.MediaFormat> = []
+    let warnings: Vec<str> = []
+    let saw_cipher = false
+
+    let .Some(streaming_v) = walk_json(root, ["streamingData"]) else {
+        fail mh_types.PluginError.Unavailable { reason: "client ${client.name} returned no streamingData" }
+    }
+    let streaming = streaming_v.to_owned()
+    let has_sabr = walk_str(streaming, ["serverAbrStreamingUrl"]).is_some()
+    let seen: Set<str> = []
+
+    let groups: [(str, str); 2] = [("formats", "progressive"), ("adaptiveFormats", "adaptive")]
+    for (arr_key, note) in groups {
+        if streaming.get_view(arr_key) is .Some(.List(entries)) {
+            for entry in entries.view_of() {
+                let ev = entry.clone()
+                if walk_str(ev, ["url"]) is .Some(url) {
+                    if build_format(ev, url, client, extracted_at, video_id, .Some(note.clone())) is .Some(fmt) {
+                        let key = "${fmt.format_id}|${fmt.audio_track_id ?? ""}"
+                        if seen.insert(key) {
+                            formats.push(fmt)
+                        }
+                    }
+                } else if walk_str(ev, ["signatureCipher"]).is_some() || walk_str(ev, ["cipher"]).is_some() {
+                    saw_cipher = true
+                }
+            }
+        }
+    }
+
+    let hls_manifest_url = walk_str(streaming, ["hlsManifestUrl"])
+    if hls_manifest_url is .Some(hls_url) {
+        formats.push(mh_types.MediaFormat {
+            format_id: "hls"
+            url: hls_url.clone()
+            container: "m3u8"
+            mime_type: .Some("application/x-mpegURL")
+            has_video: true
+            has_audio: true
+            is_hls: true
+            send_cookies: client.supports_cookies
+            headers: [mh_types.HeaderEntry { name: "user-agent", value: client.user_agent.clone() }]
+            provenance: mh_types.FormatProvenance {
+                client_name: client.name.clone()
+                client_version: client.version.clone()
+                extracted_at_unix: extracted_at
+                direct_url: true
+                note: .Some("hls_manifest")
+            }
+        })
+    }
+
+    if formats.is_empty() {
+        if saw_cipher {
+            fail mh_types.PluginError.DecipherRequired {
+                client: client.name.clone()
+                detail: "only signatureCipher formats were returned"
+            }
+        }
+        if has_sabr {
+            fail mh_types.PluginError.SabrRequired {
+                client: client.name.clone()
+                detail: "only serverAbrStreamingUrl was returned"
+            }
+        }
+        fail mh_types.PluginError.Unavailable {
+            reason: "client ${client.name} returned zero playable formats"
+        }
+    }
+    if saw_cipher {
+        warnings.push("client ${client.name} returned some signatureCipher formats that were skipped")
+    }
+    (formats, warnings, hls_manifest_url)
+}
+
+/// Fetches and expands a YouTube `hlsManifestUrl` into individual selectable `MediaFormat`s.
+pub fn expand_hls_manifest(
+    hls_url: str
+    client: InnerTubeClient
+    extracted_at: u64
+    video_id: str
+) -> Vec<mh_types.MediaFormat> needs { mh_types.HostServices } fails { mh_types.PluginError } {
+    let req = mh_types.HttpRequest.get(hls_url)
+        .with_cookies(client.supports_cookies)
+        .with_header("user-agent", client.user_agent)
+    let resp = mh_types.HostServices.http(req)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail mh_types.PluginError.Network {
+            message: "HLS manifest returned HTTP ${resp.status}"
+            status: .Some(resp.status)
+            retryable: resp.status >= 500 || resp.status == 429
+        }
+    }
+    let body = resp.text()?
+    let parsed = mh_core.parse_m3u8(body, resp.final_url)?
+    let .Master(master) = parsed else { return [] }
+
+    let out: Vec<mh_types.MediaFormat> = []
+    let base_headers: Vec<mh_types.HeaderEntry> = [
+        mh_types.HeaderEntry { name: "user-agent", value: client.user_agent.clone() }
+    ]
+
+    for idx in 0..master.media_tracks.len() {
+        let track = master.media_tracks[idx].clone()
+        if !std.text.eq_ignore_ascii_case(track.media_type, "AUDIO") { continue }
+        let .Some(t_url) = track.url.clone() else { continue }
+        let is_drc = std.text.ascii_lower_str(track.group_id).contains("drc")
+            || std.text.ascii_lower_str(track.name).contains("drc")
+            || t_url.contains("/drc/1/") || t_url.ends_with("/drc/1") || t_url.contains("/drc/1?")
+        let base_id = extract_itag_from_url(t_url) ?? "hls-audio-$idx"
+        let fmt_id = if is_drc && !base_id.ends_with("-drc") { "$base_id-drc" } else { base_id.clone() }
+        let a_codec = infer_hls_audio_codec(base_id)
+        let note = if track.name.is_empty() { "hls_audio" } else { "hls_audio:${track.name}" }
+        let drc_s = if is_drc { "true" } else { "false" }
+        out.push(mh_types.MediaFormat {
+            format_id: fmt_id
+            url: t_url
+            container: hls_audio_container(a_codec)
+            mime_type: .Some("application/x-mpegURL")
+            audio_codec: .Some(a_codec)
+            audio_sample_rate: .Some(44_100)
+            audio_channels: if track.channels.is_some() { track.channels } else { .Some(2) }
+            has_video: false
+            has_audio: true
+            is_hls: true
+            language: track.language.clone()
+            audio_track_id: if track.group_id.is_empty() { .None } else { .Some(track.group_id.clone()) }
+            is_default_audio: track.is_default
+            is_drc
+            send_cookies: client.supports_cookies
+            resume_key: .Some("yt-hls:$video_id:audio:$base_id:group=${track.group_id}:lang=${track.language ?? "-"}:drc=$drc_s")
+            headers: base_headers.clone()
+            provenance: mh_types.FormatProvenance {
+                client_name: client.name.clone()
+                client_version: client.version.clone()
+                extracted_at_unix: extracted_at
+                direct_url: true
+                note: .Some(note)
+            }
+        })
+    }
+
+    for idx in 0..master.variants.len() {
+        let v = master.variants[idx]
+        let fmt_id = extract_itag_from_url(v.url) ?? "hls-video-$idx"
+        let (v_codec, a_codec) = split_hls_codecs(v.codecs)
+        let has_audio = v.audio_group.is_none() && a_codec.is_some()
+        let has_video = v_codec.is_some() || v.height.is_some() || !has_audio
+        out.push(mh_types.MediaFormat {
+            format_id: fmt_id
+            url: v.url.clone()
+            container: "ts"
+            mime_type: .Some("application/x-mpegURL")
+            video_codec: v_codec
+            audio_codec: if has_audio { a_codec } else { .None }
+            width: v.width
+            height: v.height
+            fps: v.frame_rate
+            bitrate_bps: if v.average_bandwidth.is_some() { v.average_bandwidth } else { .Some(v.bandwidth) }
+            has_video
+            has_audio
+            is_hls: true
+            send_cookies: client.supports_cookies
+            resume_key: .Some("yt-hls:$video_id:video:$fmt_id:group=${v.audio_group ?? "-"}:codecs=${v.codecs ?? "-"}:height=${v.height ?? 0}:bw=${v.bandwidth}")
+            headers: base_headers.clone()
+            provenance: mh_types.FormatProvenance {
+                client_name: client.name.clone()
+                client_version: client.version.clone()
+                extracted_at_unix: extracted_at
+                direct_url: true
+                note: .Some("hls_variant")
+            }
+        })
+    }
+    out
+}

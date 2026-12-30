@@ -1,0 +1,607 @@
+/// Pure-Blood WebM (EBML) video+audio copy-merger with Duration, Cues, and SeekHead.
+/// Fixes two subtle bugs from mediahub-rs:
+///   1. Preserves original block order when a Cluster contains blocks before Timecode.
+///   2. Reserves 128 bytes for SeekHead so pad == 1 can never silently drop SeekHead.
+namespace mh_mux
+
+const ID_EBML: u64 = 0x1a45dfa3
+const ID_DOCTYPE: u64 = 0x4282
+const ID_SEGMENT: u64 = 0x18538067
+const ID_SEEK_HEAD: u64 = 0x114d9b74
+const ID_SEEK: u64 = 0x4dbb
+const ID_SEEK_ID: u64 = 0x53ab
+const ID_SEEK_POSITION: u64 = 0x53ac
+const ID_VOID: u64 = 0xec
+const ID_INFO: u64 = 0x1549a966
+const ID_TIMECODE_SCALE: u64 = 0x2ad7b1
+const ID_DURATION: u64 = 0x4489
+const ID_MUXING_APP: u64 = 0x4d80
+const ID_WRITING_APP: u64 = 0x5741
+const ID_TRACKS: u64 = 0x1654ae6b
+const ID_TRACK_ENTRY: u64 = 0xae
+const ID_TRACK_NUMBER: u64 = 0xd7
+const ID_TRACK_UID: u64 = 0x73c5
+const ID_TRACK_TYPE: u64 = 0x83
+const ID_CONTENT_ENCODINGS: u64 = 0x6d80
+const ID_CLUSTER: u64 = 0x1f43b675
+const ID_TIMECODE: u64 = 0xe7
+const ID_SIMPLE_BLOCK: u64 = 0xa3
+const ID_BLOCK_GROUP: u64 = 0xa0
+const ID_BLOCK: u64 = 0xa1
+const ID_CUES: u64 = 0x1c53bb6b
+const ID_CUE_POINT: u64 = 0xbb
+const ID_CUE_TIME: u64 = 0xb3
+const ID_CUE_TRACK_POSITIONS: u64 = 0xb7
+const ID_CUE_TRACK: u64 = 0xf7
+const ID_CUE_CLUSTER_POSITION: u64 = 0xf1
+
+const SEEK_HEAD_RESERVE_BYTES: u64 = 128
+const MAX_WEBM_ELEMENT_BYTES: u64 = 256 * 1024 * 1024
+const DEFAULT_TIMECODE_SCALE: u64 = 1_000_000
+
+priv struct EbmlHeader {
+    id: u64
+    data_start: u64
+    data_len: u64
+    unknown_size: bool
+    end_pos: u64
+}
+
+priv fn read_ebml_id(data: [u8], pos: u64) -> (u64, u64) fails { MuxError } {
+    if pos >= data.len() { fail MuxError.Malformed { reason: "unexpected EOF reading EBML ID" } }
+    let first = data[pos]
+    let len: u64 = if (first & 0x80) != 0 { 1 }
+        else if (first & 0x40) != 0 { 2 }
+        else if (first & 0x20) != 0 { 3 }
+        else if (first & 0x10) != 0 { 4 }
+        else { fail MuxError.Malformed { reason: "invalid EBML ID length" } }
+    if pos + len > data.len() { fail MuxError.Malformed { reason: "truncated EBML ID" } }
+    (read_be_uint_n(data, pos, len), pos + len)
+}
+
+priv fn read_ebml_size(data: [u8], pos: u64) -> (u64, bool, u64) fails { MuxError } {
+    if pos >= data.len() { fail MuxError.Malformed { reason: "unexpected EOF reading EBML size" } }
+    let first = data[pos]
+    let len: u64 = loop (bit: u8 = 0x80, n: u64 = 1) {
+        if n > 8 { fail MuxError.Malformed { reason: "invalid EBML size vint" } }
+        if (first & bit) != 0 { break n }
+        continue(bit >> 1, n + 1)
+    }
+    if pos + len > data.len() { fail MuxError.Malformed { reason: "truncated EBML size" } }
+    let mask: u8 = if len == 8 { 0u8 } else { 0xffu8 >> len.to_u8() }
+    let val: u64 = (first & mask).to_u64()
+    let all_ones: bool = (first & mask) == mask
+    for i in 1..len {
+        let b = data[pos + i]
+        val = (val << 8) | b.to_u64()
+        if b != 0xff { all_ones = false }
+    }
+    (val, all_ones, pos + len)
+}
+
+priv fn read_element(data: [u8], pos: u64, limit: u64) -> EbmlHeader fails { MuxError } {
+    if pos >= limit { fail MuxError.Malformed { reason: "past EBML container limit" } }
+    let (id, after_id) = read_ebml_id(data, pos)?
+    let (size, unknown_size, data_start) = read_ebml_size(data, after_id)?
+    if !unknown_size && size > MAX_WEBM_ELEMENT_BYTES {
+        fail MuxError.Unsupported { reason: "EBML element exceeds 256 MiB cap" }
+    }
+    let end_pos: u64 = if unknown_size { limit } else {
+        let ep = data_start.checked_add(size) catch {
+            std.Overflow => fail MuxError.Malformed { reason: "EBML size overflow" }
+        }
+        if ep > limit { fail MuxError.Malformed { reason: "EBML element exceeds parent bounds" } }
+        ep
+    }
+    EbmlHeader { id, data_start, data_len: end_pos - data_start, unknown_size, end_pos }
+}
+
+priv fn push_ebml_id(mut out: std.bytes.Bytes, id: u64) {
+    if id <= 0xff { out.push_byte(id.to_u8()) }
+    else if id <= 0xffff { out.push_u16_be(id.to_u16()) }
+    else if id <= 0xffffff { out.push_u24_be(id.to_u32()) }
+    else { out.push_u32_be(id.to_u32()) }
+}
+
+/// Encodes an EBML element size VINT, properly avoiding reserved all-ones values (e.g. 127 -> 2 bytes).
+priv fn push_ebml_size(mut out: std.bytes.Bytes, size: u64) {
+    if size < 0x7f {
+        out.push_byte((0x80 | size).to_u8())
+    } else if size < 0x3fff {
+        let v: u16 = (0x4000 | size).to_u16()
+        out.push_u16_be(v)
+    } else if size < 0x1fffff {
+        let v: u32 = (0x200000 | size).to_u32()
+        out.push_u24_be(v)
+    } else if size < 0x0fffffff {
+        let v: u32 = (0x10000000 | size).to_u32()
+        out.push_u32_be(v)
+    } else {
+        let v: u64 = 0x0100000000000000 | size
+        out.push_u64_be(v)
+    }
+}
+
+priv fn push_ebml_elem(mut out: std.bytes.Bytes, id: u64, payload: [u8]) {
+    push_ebml_id(mut out, id)
+    push_ebml_size(mut out, payload.len())
+    out.push_bytes(payload)
+}
+
+priv fn push_ebml_uint(mut out: std.bytes.Bytes, id: u64, val: u64) {
+    let b = std.bytes.Bytes.with_capacity(8)
+    if val == 0 {
+        b.push_byte(0)
+    } else {
+        let tmp: [u8; 8] = [0; 8]
+        let v = val
+        let n: u64 = 0
+        while v > 0 {
+            tmp[n] = (v & 0xff).to_u8()
+            v >>= 8
+            n += 1
+        }
+        loop (i: u64 = n) {
+            if i == 0 { break }
+            b.push_byte(tmp[i - 1])
+            continue(i - 1)
+        }
+    }
+    push_ebml_elem(mut out, id, b.view_of())
+}
+
+priv fn push_ebml_f64(mut out: std.bytes.Bytes, id: u64, val: f64) {
+    push_ebml_id(mut out, id)
+    push_ebml_size(mut out, 8)
+    out.push_u64_be(std.f64.to_bits(val))
+}
+
+priv fn push_ebml_str(mut out: std.bytes.Bytes, id: u64, s: str) {
+    push_ebml_elem(mut out, id, std.bytes.of_str(s))
+}
+
+priv fn parse_block_header(payload: [u8]) -> (u64, i16, u8, u64) fails { MuxError } {
+    if payload.len() < 4 { fail MuxError.Malformed { reason: "block too short" } }
+    let first = payload[0]
+    let len: u64 = if (first & 0x80) != 0 { 1 }
+        else if (first & 0x40) != 0 { 2 }
+        else if (first & 0x20) != 0 { 3 }
+        else if (first & 0x10) != 0 { 4 }
+        else { fail MuxError.Malformed { reason: "invalid block track vint" } }
+    if len + 3 > payload.len() { fail MuxError.Malformed { reason: "truncated block header" } }
+    let mask: u8 = if len == 8 { 0u8 } else { 0xffu8 >> len.to_u8() }
+    let track: u64 = (first & mask).to_u64()
+    for i in 1..len {
+        track = (track << 8) | payload[i].to_u64()
+    }
+    let rel = read_be_i16(payload, len)
+    let flags = payload[len + 2]
+    if (flags & 0x06) != 0 {
+        fail MuxError.Unsupported { reason: "laced WebM blocks require ffmpeg fallback" }
+    }
+    (track, rel, flags, len + 3)
+}
+
+priv struct WebmBlock {
+    time_ms: i64
+    flags: u8
+    is_simple: bool
+    frame_data: Vec<u8>
+    extra_children: Vec<u8>
+}
+
+priv struct PendingBlock {
+    rel_tc: i16
+    flags: u8
+    is_simple: bool
+    frame_data: Vec<u8>
+    extra_children: Vec<u8>
+}
+
+priv struct WebmTrackData {
+    track_entry_children: Vec<u8>
+    timecode_scale: u64
+    source_duration_ms: f64
+    blocks: Vec<WebmBlock>
+}
+
+priv fn parse_webm_input(data: [u8], want_track_type: u64) -> WebmTrackData fails { MuxError } {
+    let total = data.len()
+    let ebml = read_element(data, 0, total)?
+    if ebml.id != ID_EBML {
+        fail MuxError.Unsupported { reason: "input is not an EBML/WebM file" }
+    }
+    // Check DocType == "webm"
+    let doc_ok = false
+    loop (p: u64 = ebml.data_start) {
+        if p >= ebml.end_pos { break }
+        let el = read_element(data, p, ebml.end_pos)?
+        if el.id == ID_DOCTYPE {
+            let dt = std.text.from_utf8_slice(data[el.data_start..el.end_pos]) catch {
+                _ => ""
+            }
+            if dt.trim() == "webm" { doc_ok = true }
+        }
+        continue(el.end_pos)
+    }
+    if !doc_ok {
+        fail MuxError.Unsupported { reason: "EBML DocType is not webm" }
+    }
+
+    let seg = read_element(data, ebml.end_pos, total)?
+    if seg.id != ID_SEGMENT {
+        fail MuxError.Malformed { reason: "missing WebM Segment element" }
+    }
+
+    let tc_scale: u64 = DEFAULT_TIMECODE_SCALE
+    let duration_raw: f64 = 0.0
+    let selected_track_num: Option<u64> = .None
+    let track_entry_children: Vec<u8> = []
+    let blocks: Vec<WebmBlock> = []
+
+    loop (p: u64 = seg.data_start) {
+        if p >= seg.end_pos { break }
+        let el = read_element(data, p, seg.end_pos)?
+        if el.id == ID_INFO {
+            loop (ip: u64 = el.data_start) {
+                if ip >= el.end_pos { break }
+                let ie = read_element(data, ip, el.end_pos)?
+                if ie.id == ID_TIMECODE_SCALE {
+                    let s = read_be_uint_n(data, ie.data_start, ie.data_len)
+                    if s > 0 { tc_scale = s }
+                } else if ie.id == ID_DURATION {
+                    if ie.data_len == 4 {
+                        duration_raw = std.f32.from_bits(read_be_u32(data, ie.data_start)).to_f64()
+                    } else if ie.data_len == 8 {
+                        duration_raw = std.f64.from_bits(read_be_u64(data, ie.data_start))
+                    }
+                }
+                continue(ie.end_pos)
+            }
+        } else if el.id == ID_TRACKS {
+            loop (tp: u64 = el.data_start) {
+                if tp >= el.end_pos { break }
+                let te = read_element(data, tp, el.end_pos)?
+                if te.id != ID_TRACK_ENTRY { continue(te.end_pos) }
+                let t_num: u64 = 0
+                let t_type: u64 = 0
+                let kept = std.bytes.Bytes.new()
+                loop (cp: u64 = te.data_start) {
+                    if cp >= te.end_pos { break }
+                    let ce = read_element(data, cp, te.end_pos)?
+                    if ce.id == ID_CONTENT_ENCODINGS {
+                        fail MuxError.Unsupported { reason: "encrypted/encoded WebM requires ffmpeg" }
+                    }
+                    if ce.id == ID_TRACK_NUMBER {
+                        t_num = read_be_uint_n(data, ce.data_start, ce.data_len)
+                    } else if ce.id == ID_TRACK_UID {
+                        // Rewritten cleanly when emitting output TrackEntry
+                        ()
+                    } else if ce.id == ID_TRACK_TYPE {
+                        t_type = read_be_uint_n(data, ce.data_start, ce.data_len)
+                        kept.push_bytes(data[cp..ce.end_pos])
+                    } else {
+                        kept.push_bytes(data[cp..ce.end_pos])
+                    }
+                    continue(ce.end_pos)
+                }
+                if selected_track_num.is_none() && t_type == want_track_type && t_num > 0 {
+                    selected_track_num = .Some(t_num)
+                    track_entry_children = std.bytes.Bytes.into_vec(move kept)
+                }
+                continue(te.end_pos)
+            }
+        } else if el.id == ID_CLUSTER {
+            let .Some(target_num) = selected_track_num else {
+                fail MuxError.Unsupported { reason: "WebM Cluster appeared before Tracks" }
+            }
+            let cluster_tc: u64 = 0
+            // Fixed bug: buffer ALL blocks in document order before applying cluster_tc.
+            let pending: Vec<PendingBlock> = []
+            loop (cp: u64 = el.data_start) {
+                if cp >= el.end_pos { break }
+                let ce = read_element(data, cp, el.end_pos)?
+                if ce.id == ID_TIMECODE {
+                    cluster_tc = read_be_uint_n(data, ce.data_start, ce.data_len)
+                } else if ce.id == ID_SIMPLE_BLOCK {
+                    let payload = data[ce.data_start..ce.end_pos]
+                    let (t_num, rel, flags, hdr_len) = parse_block_header(payload)?
+                    if t_num == target_num {
+                        pending.push(PendingBlock {
+                            rel_tc: rel
+                            flags
+                            is_simple: true
+                            frame_data: payload[hdr_len..].to_vec()
+                            extra_children: []
+                        })
+                    }
+                } else if ce.id == ID_BLOCK_GROUP {
+                    let matched = false
+                    let rel_v: i16 = 0
+                    let flags_v: u8 = 0
+                    let frame_v: Vec<u8> = []
+                    let extras = std.bytes.Bytes.new()
+                    loop (gp: u64 = ce.data_start) {
+                        if gp >= ce.end_pos { break }
+                        let ge = read_element(data, gp, ce.end_pos)?
+                        if ge.id == ID_BLOCK {
+                            let payload = data[ge.data_start..ge.end_pos]
+                            let (t_num, rel, flags, hdr_len) = parse_block_header(payload)?
+                            if t_num == target_num {
+                                matched = true
+                                rel_v = rel
+                                flags_v = flags
+                                frame_v = payload[hdr_len..].to_vec()
+                            }
+                        } else {
+                            if tc_scale != DEFAULT_TIMECODE_SCALE {
+                                fail MuxError.Unsupported { reason: "BlockGroup metadata with non-ms TimecodeScale" }
+                            }
+                            extras.push_bytes(data[gp..ge.end_pos])
+                        }
+                        continue(ge.end_pos)
+                    }
+                    if matched {
+                        pending.push(PendingBlock {
+                            rel_tc: rel_v
+                            flags: flags_v
+                            is_simple: false
+                            frame_data: frame_v
+                            extra_children: std.bytes.Bytes.into_vec(move extras)
+                        })
+                    }
+                }
+                continue(ce.end_pos)
+            }
+            for pb in pending {
+                let raw_t: i64 = cluster_tc.to_i64() + pb.rel_tc.to_i64()
+                let t_ms: i64 = if tc_scale == DEFAULT_TIMECODE_SCALE {
+                    raw_t
+                } else {
+                    (raw_t.to_f64() * tc_scale.to_f64() / 1_000_000.0).round().to_i64()
+                }
+                blocks.push(WebmBlock {
+                    time_ms: if t_ms < 0 { 0 } else { t_ms }
+                    flags: pb.flags
+                    is_simple: pb.is_simple
+                    frame_data: pb.frame_data.clone()
+                    extra_children: pb.extra_children.clone()
+                })
+            }
+        }
+        continue(el.end_pos)
+    }
+
+    if selected_track_num.is_none() {
+        fail MuxError.Unsupported { reason: "requested WebM track type not found" }
+    }
+    let src_dur_ms = duration_raw * tc_scale.to_f64() / 1_000_000.0
+    WebmTrackData {
+        track_entry_children
+        timecode_scale: tc_scale
+        source_duration_ms: src_dur_ms
+        blocks
+    }
+}
+
+priv fn push_track_entry(mut tracks_body: std.bytes.Bytes, track_num: u64, uid: u64, children: [u8]) {
+    let entry = std.bytes.Bytes.with_capacity(children.len() + 32)
+    push_ebml_uint(mut entry, ID_TRACK_NUMBER, track_num)
+    push_ebml_uint(mut entry, ID_TRACK_UID, uid)
+    entry.push_bytes(children)
+    push_ebml_elem(mut tracks_body, ID_TRACK_ENTRY, entry.view_of())
+}
+
+priv fn push_block(mut cluster_body: std.bytes.Bytes, track_num: u8, rel_ms: i16, blk: WebmBlock) {
+    let payload = std.bytes.Bytes.with_capacity(blk.frame_data.len() + 4)
+    payload.push_byte(0x80 | track_num)
+    payload.push_u16_be(rel_ms.to_u16())
+    payload.push_byte(blk.flags)
+    payload.push_bytes(blk.frame_data)
+    if blk.is_simple && blk.extra_children.is_empty() {
+        push_ebml_elem(mut cluster_body, ID_SIMPLE_BLOCK, payload.view_of())
+    } else {
+        let grp = std.bytes.Bytes.with_capacity(payload.len() + blk.extra_children.len() + 16)
+        push_ebml_elem(mut grp, ID_BLOCK, payload.view_of())
+        grp.push_bytes(blk.extra_children)
+        push_ebml_elem(mut cluster_body, ID_BLOCK_GROUP, grp.view_of())
+    }
+}
+
+priv fn build_seek_entry(id_bytes: [u8], pos: u64) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(24)
+    push_ebml_elem(mut body, ID_SEEK_ID, id_bytes)
+    push_ebml_uint(mut body, ID_SEEK_POSITION, pos)
+    let entry = std.bytes.Bytes.with_capacity(32)
+    push_ebml_elem(mut entry, ID_SEEK, body.view_of())
+    std.bytes.Bytes.into_vec(move entry)
+}
+
+priv struct CueRecord {
+    time_ms: u64
+    cluster_pos: u64
+}
+
+/// Pure-Blood WebM copy-merger: combines video (`track 1`) and audio (`track 2`) into `out_path`
+/// with Duration, Cues, and SeekHead for instant seeking.
+pub fn merge_webm(video_path: str, audio_path: str, out_path: str) needs { std.sys.Fs } fails { MuxError } {
+    let v_raw = read_file_bytes(video_path)?
+    let a_raw = read_file_bytes(audio_path)?
+    let video = parse_webm_input(v_raw, 1)?
+    let audio = parse_webm_input(a_raw, 2)?
+
+    let out = std.bytes.Bytes.with_capacity(v_raw.len() + a_raw.len() + 4096)
+
+    // EBML Header
+    let hdr = std.bytes.Bytes.new()
+    push_ebml_uint(mut hdr, 0x4286, 1) // EBMLVersion
+    push_ebml_uint(mut hdr, 0x42f7, 1) // EBMLReadVersion
+    push_ebml_uint(mut hdr, 0x42f2, 4) // EBMLMaxIDLength
+    push_ebml_uint(mut hdr, 0x42f3, 8) // EBMLMaxSizeLength
+    push_ebml_str(mut hdr, ID_DOCTYPE, "webm")
+    push_ebml_uint(mut hdr, 0x4287, 4) // DocTypeVersion
+    push_ebml_uint(mut hdr, 0x4285, 2) // DocTypeReadVersion
+    push_ebml_elem(mut out, ID_EBML, hdr.view_of())
+
+    // Unknown-size Segment
+    push_ebml_id(mut out, ID_SEGMENT)
+    out.push_bytes(b"\x01\xff\xff\xff\xff\xff\xff\xff")
+    let seg_data_start = out.len()
+
+    // Fixed bug: reserve 128 bytes for SeekHead (so pad != 1).
+    let seek_head_off = out.len()
+    push_ebml_id(mut out, ID_VOID)
+    push_ebml_size(mut out, SEEK_HEAD_RESERVE_BYTES - 2)
+    for _ in 0..(SEEK_HEAD_RESERVE_BYTES - 2) {
+        out.push_byte(0)
+    }
+
+    // Info
+    let info_rel_pos = out.len() - seg_data_start
+    let info_body = std.bytes.Bytes.new()
+    push_ebml_uint(mut info_body, ID_TIMECODE_SCALE, DEFAULT_TIMECODE_SCALE)
+    push_ebml_str(mut info_body, ID_MUXING_APP, "mediahub-blood")
+    push_ebml_str(mut info_body, ID_WRITING_APP, "mediahub-blood")
+    let dur_local_off = info_body.len() + 3 // ID (2B) + size (1B=0x88)
+    push_ebml_f64(mut info_body, ID_DURATION, 0.0)
+    let info_hdr_off = out.len()
+    push_ebml_id(mut out, ID_INFO)
+    push_ebml_size(mut out, info_body.len())
+    let dur_file_off = out.len() + dur_local_off
+    let _ = info_hdr_off
+    out.push_bytes(info_body.view_of())
+
+    // Tracks
+    let tracks_rel_pos = out.len() - seg_data_start
+    let tracks_body = std.bytes.Bytes.new()
+    push_track_entry(mut tracks_body, 1, 1, video.track_entry_children)
+    push_track_entry(mut tracks_body, 2, 2, audio.track_entry_children)
+    push_ebml_elem(mut out, ID_TRACKS, tracks_body.view_of())
+
+    // Interleave blocks into Clusters
+    let cues: Vec<CueRecord> = []
+    let vi: u64 = 0
+    let ai: u64 = 0
+    let v_len = video.blocks.len()
+    let a_len = audio.blocks.len()
+    let max_time_ms: i64 = 0
+    let prev_v: i64 = 0
+    let last_v_delta: i64 = 0
+    let prev_a: i64 = 0
+    let last_a_delta: i64 = 0
+
+    let cur_cluster = std.bytes.Bytes.new()
+    let cur_start_ms: i64 = 0
+    let cur_has_data = false
+    let cur_has_keyframe = false
+    let cur_first_kf_ms: i64 = 0
+
+    while vi < v_len || ai < a_len {
+        let take_video = if vi >= v_len { false }
+            else if ai >= a_len { true }
+            else { video.blocks[vi].time_ms <= audio.blocks[ai].time_ms }
+        let t_ms: i64 = if take_video { video.blocks[vi].time_ms } else { audio.blocks[ai].time_ms }
+        let is_v_kf: bool = take_video && ((video.blocks[vi].flags & 0x80) != 0)
+        if t_ms > max_time_ms { max_time_ms = t_ms }
+        if take_video {
+            if vi > 0 && t_ms > prev_v { last_v_delta = t_ms - prev_v }
+            prev_v = t_ms
+        } else {
+            if ai > 0 && t_ms > prev_a { last_a_delta = t_ms - prev_a }
+            prev_a = t_ms
+        }
+
+        let need_flush = cur_has_data && (
+            t_ms < cur_start_ms
+            || (t_ms - cur_start_ms) > 30_000
+            || cur_cluster.len() > 4 * 1024 * 1024
+            || (is_v_kf && cur_has_keyframe && ((t_ms - cur_start_ms) >= 1_000 || cur_cluster.len() > 64 * 1024))
+        )
+        if need_flush {
+            let cluster_rel = out.len() - seg_data_start
+            let cue_t: u64 = if cur_has_keyframe { cur_first_kf_ms.to_u64() } else { cur_start_ms.to_u64() }
+            cues.push(CueRecord { time_ms: cue_t, cluster_pos: cluster_rel })
+            push_ebml_elem(mut out, ID_CLUSTER, cur_cluster.view_of())
+            cur_cluster.clear()
+            cur_has_data = false
+            cur_has_keyframe = false
+        }
+        if !cur_has_data {
+            cur_start_ms = t_ms
+            push_ebml_uint(mut cur_cluster, ID_TIMECODE, t_ms.to_u64())
+            cur_has_data = true
+        }
+        if is_v_kf && !cur_has_keyframe {
+            cur_has_keyframe = true
+            cur_first_kf_ms = t_ms
+        }
+        let rel_i16 = (t_ms - cur_start_ms).to_i16()
+        if take_video {
+            push_block(mut cur_cluster, 1, rel_i16, video.blocks[vi])
+            vi += 1
+        } else {
+            push_block(mut cur_cluster, 2, rel_i16, audio.blocks[ai])
+            ai += 1
+        }
+    }
+    if cur_has_data {
+        let cluster_rel = out.len() - seg_data_start
+        let cue_t: u64 = if cur_has_keyframe { cur_first_kf_ms.to_u64() } else { cur_start_ms.to_u64() }
+        cues.push(CueRecord { time_ms: cue_t, cluster_pos: cluster_rel })
+        push_ebml_elem(mut out, ID_CLUSTER, cur_cluster.view_of())
+    }
+
+    // Cues
+    let cues_rel_pos = out.len() - seg_data_start
+    let cues_body = std.bytes.Bytes.new()
+    for cue in cues {
+        let tp = std.bytes.Bytes.new()
+        push_ebml_uint(mut tp, ID_CUE_TRACK, 1)
+        push_ebml_uint(mut tp, ID_CUE_CLUSTER_POSITION, cue.cluster_pos)
+        let cp = std.bytes.Bytes.new()
+        push_ebml_uint(mut cp, ID_CUE_TIME, cue.time_ms)
+        push_ebml_elem(mut cp, ID_CUE_TRACK_POSITIONS, tp.view_of())
+        push_ebml_elem(mut cues_body, ID_CUE_POINT, cp.view_of())
+    }
+    push_ebml_elem(mut out, ID_CUES, cues_body.view_of())
+
+    // Patch final Duration
+    let delta_raw = if last_v_delta > last_a_delta { last_v_delta } else { last_a_delta }
+    let delta = if delta_raw < 1 { 1 } else if delta_raw > 1000 { 1000 } else { delta_raw }
+    let est_ms = (max_time_ms + delta).to_f64()
+    let final_ms = est_ms
+    if video.source_duration_ms > final_ms { final_ms = video.source_duration_ms }
+    if audio.source_duration_ms > final_ms { final_ms = audio.source_duration_ms }
+
+    // Build SeekHead
+    let sh_body = std.bytes.Bytes.new()
+    sh_body.push_bytes(build_seek_entry(b"\x15\x49\xa9\x66", info_rel_pos))
+    sh_body.push_bytes(build_seek_entry(b"\x16\x54\xae\x6b", tracks_rel_pos))
+    sh_body.push_bytes(build_seek_entry(b"\x1c\x53\xbb\x6b", cues_rel_pos))
+    let sh = std.bytes.Bytes.new()
+    push_ebml_elem(mut sh, ID_SEEK_HEAD, sh_body.view_of())
+
+    let final_buf = std.bytes.Bytes.into_vec(move out)
+    write_be_u64_at(mut final_buf.items.slice_mut(0, final_buf.len()), dur_file_off, std.f64.to_bits(final_ms))
+
+    let sh_len = sh.len()
+    if sh_len <= SEEK_HEAD_RESERVE_BYTES {
+        let pad = SEEK_HEAD_RESERVE_BYTES - sh_len
+        if pad == 0 || pad >= 2 {
+            let sh_view = sh.view_of()
+            for i in 0..sh_len {
+                final_buf[seek_head_off + i] = sh_view[i]
+            }
+            if pad >= 2 {
+                let p_off = seek_head_off + sh_len
+                final_buf[p_off] = ID_VOID.to_u8()
+                final_buf[p_off + 1] = (0x80 | (pad - 2)).to_u8()
+                for i in 2..pad {
+                    final_buf[p_off + i] = 0
+                }
+            }
+        }
+    }
+
+    write_file_atomic(out_path, final_buf)?
+}

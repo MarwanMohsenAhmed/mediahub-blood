@@ -1,0 +1,179 @@
+/// Bounded disk key-value cache matching mediahub-rs `mh-cache`.
+namespace mh_cache
+
+pub const HEADER_LEN: u64 = 16
+pub const DEFAULT_MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024
+pub const DEFAULT_MAX_CACHE_ENTRIES: u64 = 1024
+
+/// Persistent disk-backed key-value cache with TTL and size/entry caps.
+pub struct DiskCache {
+    pub root_dir: str
+    pub max_bytes: u64 = DEFAULT_MAX_CACHE_BYTES
+    pub max_entries: u64 = DEFAULT_MAX_CACHE_ENTRIES
+    pub writes: u64 = 0
+}
+
+pub fn DiskCache.new(root_dir: str) -> DiskCache needs { std.sys.Fs } fails { mh_types.PluginError } {
+    DiskCache.with_limits(root_dir, DEFAULT_MAX_CACHE_BYTES, DEFAULT_MAX_CACHE_ENTRIES)?
+}
+
+pub fn DiskCache.with_limits(root_dir: str, max_bytes: u64, max_entries: u64) -> DiskCache needs { std.sys.Fs } fails { mh_types.PluginError } {
+    std.sys.Fs.make_dir_all(root_dir) catch {
+        std.sys.IoError { kind, path } => fail mh_types.PluginError.Cache {
+            message: "failed creating cache dir '$path': $kind"
+        }
+    }
+    let clamped_bytes = if max_bytes < HEADER_LEN + 1 { HEADER_LEN + 1 } else { max_bytes }
+    let clamped_entries = if max_entries < 1 { 1 } else { max_entries }
+    DiskCache {
+        root_dir: root_dir.clone()
+        max_bytes: clamped_bytes
+        max_entries: clamped_entries
+        writes: 0
+    }
+}
+
+priv fn entry_path(root_dir: str, key: str) -> str {
+    let hash = sha256_hex(key)
+    std.path.join(root_dir, "$hash.cache")
+}
+
+priv fn read_be_u64(data: [u8], off: u64) -> u64 {
+    (data[off].to_u64() << 56)
+        | (data[off + 1].to_u64() << 48)
+        | (data[off + 2].to_u64() << 40)
+        | (data[off + 3].to_u64() << 32)
+        | (data[off + 4].to_u64() << 24)
+        | (data[off + 5].to_u64() << 16)
+        | (data[off + 6].to_u64() << 8)
+        | data[off + 7].to_u64()
+}
+
+priv fn current_unix_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.now()
+    ns / 1_000_000
+}
+
+priv fn is_expired_header(raw: [u8], now_ms: u64) -> bool {
+    if raw.len() < HEADER_LEN { return true }
+    let hi = read_be_u64(raw, 0)
+    let lo = read_be_u64(raw, 8)
+    if hi > 0 { return false }
+    now_ms >= lo
+}
+
+/// Retrieves a cached payload if present and unexpired.
+pub fn DiskCache.get(c: DiskCache, key: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock } fails { mh_types.PluginError } {
+    let path = entry_path(c.root_dir, key)
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return .None
+    }
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is .NotFound { return .None }
+            fail mh_types.PluginError.Cache { message: "failed reading cache '$ep': $kind" }
+        }
+    }
+    if raw.len() < HEADER_LEN {
+        std.sys.Fs.remove(path) ?? ()
+        return .None
+    }
+    let now_ms = current_unix_ms()
+    if is_expired_header(raw, now_ms) {
+        std.sys.Fs.remove(path) ?? ()
+        return .None
+    }
+    .Some(raw.view_of()[HEADER_LEN..].to_vec())
+}
+
+/// Stores `value` under `key` with TTL in seconds (`ttl_secs == 0` deletes the entry).
+pub fn DiskCache.set(mut c: DiskCache, key: str, value: [u8], ttl_secs: u64) needs { std.sys.Fs, std.sys.Clock } fails { mh_types.PluginError } {
+    c.set_with_ttl_ms(key, value, ttl_secs.saturating_mul(1000))?
+}
+
+/// Stores `value` under `key` with TTL in milliseconds using atomic write.
+pub fn DiskCache.set_with_ttl_ms(mut c: DiskCache, key: str, value: [u8], ttl_ms: u64) needs { std.sys.Fs, std.sys.Clock } fails { mh_types.PluginError } {
+    let path = entry_path(c.root_dir, key)
+    if ttl_ms == 0 {
+        std.sys.Fs.remove(path) ?? ()
+        return
+    }
+    let expires_ms = current_unix_ms().saturating_add(ttl_ms)
+    let buf = std.bytes.Bytes.with_capacity(HEADER_LEN + value.len())
+    buf.push_u64_be(0)
+    buf.push_u64_be(expires_ms)
+    buf.push_bytes(value)
+    std.sys.Fs.write_atomic(path, buf.view_of()) catch {
+        std.sys.IoError { kind, path: ep } => fail mh_types.PluginError.Cache {
+            message: "failed writing cache entry '$ep': $kind"
+        }
+    }
+    c.writes += 1
+    if c.max_entries <= 32 || (c.writes % 16) == 0 {
+        let _ = c.enforce_limits()
+    }
+}
+
+/// Removes a specific key if present.
+pub fn DiskCache.delete(c: DiskCache, key: str) needs { std.sys.Fs } fails { mh_types.PluginError } {
+    let path = entry_path(c.root_dir, key)
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is .NotFound { return }
+            fail mh_types.PluginError.Cache { message: "failed deleting cache '$ep': $kind" }
+        }
+    }
+}
+
+@derive(Eq, Show)
+priv struct CacheEntryMeta {
+    path: str
+    len: u64
+    modified_ns: u64
+}
+
+/// Removes expired `.cache` entries and returns how many were deleted.
+pub fn DiskCache.purge_expired(c: DiskCache) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let entries = std.sys.Fs.list(c.root_dir) ?? []
+    let now_ms = current_unix_ms()
+    let removed: u64 = 0
+    for entry in entries {
+        if !entry.name.ends_with(".cache") { continue }
+        let full = std.path.join(c.root_dir, entry.name)
+        let raw = std.sys.Fs.read(full) ?? []
+        if is_expired_header(raw, now_ms) {
+            std.sys.Fs.remove(full) ?? ()
+            removed += 1
+        }
+    }
+    removed
+}
+
+/// Evicts expired entries first, then oldest-mtime entries until size/count budgets fit.
+pub fn DiskCache.enforce_limits(c: DiskCache) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let evicted = c.purge_expired()
+    let entries = std.sys.Fs.list(c.root_dir) ?? []
+    let live: Vec<CacheEntryMeta> = []
+    let total_bytes: u64 = 0
+    for entry in entries {
+        if !entry.name.ends_with(".cache") { continue }
+        let full = std.path.join(c.root_dir, entry.name)
+        if (try std.sys.Fs.stat(full)).ok() is .Some(st) {
+            total_bytes = total_bytes.saturating_add(st.len)
+            live.push(CacheEntryMeta { path: full, len: st.len, modified_ns: st.modified.ns.to_u64() })
+        }
+    }
+    if live.len() <= c.max_entries && total_bytes <= c.max_bytes {
+        return evicted
+    }
+    live.sort_by { a, b => a.modified_ns.cmp(b.modified_ns) }
+    let remaining = live.len()
+    for item in live {
+        if remaining <= c.max_entries && total_bytes <= c.max_bytes { break }
+        std.sys.Fs.remove(item.path) ?? ()
+        evicted += 1
+        remaining = remaining.saturating_sub(1)
+        total_bytes = total_bytes.saturating_sub(item.len)
+    }
+    evicted
+}

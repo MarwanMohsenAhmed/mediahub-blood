@@ -1,0 +1,133 @@
+/// Filename sanitization, Windows reserved-name protection, atomic writes,
+/// and container magic-byte integrity verification.
+namespace mh_dl
+
+/// Returns true if name (first dot-segment, uppercase) matches a Windows reserved device name.
+priv fn is_windows_reserved_name(stem: str) -> bool {
+    let dot = stem.find(".") catch { std.NotFound => stem.len() }
+    let first_v: view str = stem[..dot]
+    let up = std.text.ascii_upper_str(first_v.to_owned().trim())
+    match up {
+        "CON" | "PRN" | "AUX" | "NUL"
+        | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+        | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9" => true
+        _ => false
+    }
+}
+
+priv fn is_bidi_control(cp: u32) -> bool {
+    cp == 0x200e || cp == 0x200f
+        || (cp >= 0x202a && cp <= 0x202e)
+        || (cp >= 0x2066 && cp <= 0x2069)
+        || cp == 0x061c || cp == 0xfeff
+}
+
+/// Cross-platform filename sanitizer (caps at 120 chars / 180 UTF-8 bytes, strips bidi controls,
+/// replaces illegal/control chars with `_`, trims trailing dots/spaces, protects Windows reserved names).
+pub fn sanitize_filename(input: str) -> str {
+    let out = ""
+    let char_count: u64 = 0
+    for ch in input.chars() {
+        if char_count >= 120 { break }
+        let cp: u32 = ch
+        if is_bidi_control(cp) { continue }
+        let next_s = if cp < 0x20 || cp == 0x7f
+            || cp == '<' || cp == '>' || cp == ':' || cp == '"'
+            || cp == '/' || cp == '\\' || cp == '|' || cp == '?' || cp == '*'
+        {
+            "_"
+        } else {
+            let tmp = ""
+            tmp.push_char(ch)
+            tmp
+        }
+        if out.len() + next_s.len() > 180 { break }
+        out.push(next_s)
+        char_count += 1
+    }
+    while out.ends_with(" ") || out.ends_with(".") {
+        let s: view str = out[..(out.len() - 1)]
+        out = s.to_owned()
+    }
+    if out.is_empty() {
+        return "media"
+    }
+    if is_windows_reserved_name(out) {
+        return "_$out"
+    }
+    out
+}
+
+/// Verifies container magic bytes at the start of `data` for `container`.
+pub fn check_magic_bytes(data: [u8], container: str) -> bool {
+    if data.is_empty() { return false }
+    let c = std.text.ascii_lower_str(container.trim())
+    match c {
+        "mp4" | "m4a" | "m4v" | "mov" | "3gp" => {
+            if data.len() < 8 { return false }
+            let t = data[4..8]
+            let is_ftyp = t[0] == 'f' && t[1] == 't' && t[2] == 'y' && t[3] == 'p'
+            let is_styp = t[0] == 's' && t[1] == 't' && t[2] == 'y' && t[3] == 'p'
+            let is_moov = t[0] == 'm' && t[1] == 'o' && t[2] == 'o' && t[3] == 'v'
+            let is_mdat = t[0] == 'm' && t[1] == 'd' && t[2] == 'a' && t[3] == 't'
+            let is_free = t[0] == 'f' && t[1] == 'r' && t[2] == 'e' && t[3] == 'e'
+            let is_wide = t[0] == 'w' && t[1] == 'i' && t[2] == 'd' && t[3] == 'e'
+            is_ftyp || is_styp || is_moov || is_mdat || is_free || is_wide
+        }
+        "webm" | "mkv" => {
+            data.len() >= 4 && data[0] == 0x1a && data[1] == 0x45 && data[2] == 0xdf && data[3] == 0xa3
+        }
+        "ts" | "m2ts" => {
+            if data[0] != 0x47 { return false }
+            if data.len() > 188 { data[188] == 0x47 } else { true }
+        }
+        "hls" => {
+            if data[0] == 0x47 { return true }
+            if data.len() >= 8 && check_magic_bytes(data, "mp4") { return true }
+            if data.len() >= 3 && data[0] == 'I' && data[1] == 'D' && data[2] == '3' { return true }
+            if data.len() >= 2 && data[0] == 0xff && (data[1] & 0xf0) == 0xf0 { return true }
+            false
+        }
+        _ => true
+    }
+}
+
+/// Validates downloaded file length and container magic bytes (O(1) RAM: reads only 256-byte header).
+pub fn verify_file_integrity(path: str, container: str, expected_len: Option<u64>) needs { std.sys.Fs } fails { mh_types.PluginError } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind, path: ep } => fail mh_types.classify_io_error("$ep: $kind", .None)
+    }
+    if st.len == 0 {
+        fail mh_types.PluginError.CorruptDownload { reason: "downloaded file is empty: $path" }
+    }
+    if expected_len is .Some(exp) {
+        if exp > 0 && st.len != exp {
+            fail mh_types.PluginError.CorruptDownload {
+                reason: "size mismatch for '$path': got ${st.len} bytes, expected $exp"
+            }
+        }
+    }
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        std.sys.IoError { kind, path: ep } => fail mh_types.classify_io_error("$ep: $kind", .None)
+    }
+    let head = std.bytes.Bytes.new()
+    let read_res = try std.sys.Fs.read_at(fd, 0, 256, mut head)
+    std.sys.Fs.close_quiet(move fd)
+    match read_res {
+        .Err(std.sys.IoError { kind, path: ep }) => fail mh_types.classify_io_error("$ep: $kind", .None)
+        .Ok(_) => ()
+    }
+    let hb = std.bytes.Bytes.into_vec(move head)
+    if !check_magic_bytes(hb, container) {
+        fail mh_types.PluginError.CorruptDownload {
+            reason: "container magic bytes invalid for '$container' in '$path'"
+        }
+    }
+}
+
+/// Atomically writes bytes to `path` via `std.sys.Fs.write_atomic` (promoting disk-limit errors).
+pub fn atomic_write_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { mh_types.PluginError } {
+    std.sys.Fs.write_atomic(path, data) catch {
+        std.sys.IoError { kind, path: ep } => fail mh_types.classify_io_error("$ep: $kind", .None)
+    }
+}

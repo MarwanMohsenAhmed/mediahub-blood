@@ -1,0 +1,528 @@
+/// Pure-Blood download engine: range-chunked `.part.meta` v3 resume, single-stream
+/// resume, HTTP 403/410 refresh hook, HLS VOD + live recording, and subtitle download.
+namespace mh_dl
+
+/// Download configuration matching mediahub-rs `DownloadOptions`.
+pub struct DownloadOptions {
+    pub concurrency: u64 = 4
+    pub chunk_size_bytes: u64 = 1_048_576
+    pub ffmpeg_bin: str = "ffmpeg"
+    pub resume: bool = true
+    pub subtitle_sleep_ms: u64 = DEFAULT_SUBTITLE_SLEEP_MS
+    pub rate_limit_bps: Option<u64> = .None
+    pub live_poll_interval_ms: Option<u64> = .None
+    pub live_max_duration_secs: Option<u64> = .None
+    pub live_stall_timeout_secs: Option<u64> = .Some(120)
+}
+
+pub fn DownloadOptions.default() -> DownloadOptions {
+    DownloadOptions {}
+}
+
+/// Checks if `dest_path` already exists, has no `.part` sibling, and passes integrity checks.
+pub fn is_already_complete(dest_path: str, container: str, expected_len: Option<u64>) -> bool needs { std.sys.Fs } {
+    let part_path = "$dest_path.part"
+    if std.sys.Fs.exists(part_path) ?? false { return false }
+    if !(std.sys.Fs.exists(dest_path) ?? false) { return false }
+    (try verify_file_integrity(dest_path, container, expected_len)).is_ok()
+}
+
+/// Downloads a byte range `[start, end_excl - 1]` (or full body if `range_opt` is `.None`).
+priv fn fetch_bytes(
+    cfg: mh_net.NetConfig
+    url: str
+    headers: [mh_types.HeaderEntry]
+    send_cookies: bool
+    range_header: Option<str>
+    max_bytes: u64
+) -> mh_types.HttpResponse needs { http.Client, std.sys.Clock } fails { mh_types.PluginError } {
+    let req = mh_types.HttpRequest.get(url)
+        .with_cookies(send_cookies)
+        .with_idempotent(true)
+        .with_timeout_secs(60)
+    for h in headers {
+        req = req.with_header(h.name, h.value)
+    }
+    if range_header is .Some(rv) {
+        req = req.with_header("range", rv)
+    }
+    let eff_cfg = mh_net.NetConfig { max_response_bytes: max_bytes, ..cfg.clone() }
+    mh_net.execute_http(eff_cfg, req)?
+}
+
+/// Downloads a direct (non-HLS) format to `dest_path` with content-keyed `.part.meta` v3 resume,
+/// strict HTTP 206 `Content-Range` verification, container magic-byte gate, and rate pacing.
+pub fn download_direct_format(
+    net_cfg: mh_net.NetConfig
+    fmt: mh_types.MediaFormat
+    dest_path: str
+    opts: DownloadOptions
+) -> u64 needs { http.Client, std.sys.Fs, std.sys.Clock } fails { mh_types.PluginError } {
+    let part_path = "$dest_path.part"
+    let meta_path = "$dest_path.part.meta"
+
+    if opts.resume && is_already_complete(dest_path, fmt.container, fmt.content_length) {
+        let st = std.sys.Fs.stat(dest_path) catch { _ => return 0 }
+        return st.len
+    }
+
+    let total_len = fmt.content_length ?? 0
+    if total_len > 0 {
+        let chunk_size = choose_dynamic_chunk_size(total_len, opts.chunk_size_bytes)
+        let meta = PartMeta.new(total_len, chunk_size, fmt.resume_key)
+        let loaded_resume = false
+        if opts.resume && (std.sys.Fs.exists(meta_path) ?? false) && (std.sys.Fs.exists(part_path) ?? false) {
+            let meta_raw = std.sys.Fs.read_text(meta_path) ?? ""
+            if PartMeta.parse(meta_raw) is .Some(saved) {
+                if saved.matches_resume(total_len, fmt.resume_key) {
+                    let part_len: u64 = if (try std.sys.Fs.stat(part_path)) is .Ok(st_part) { st_part.len } else { 0 }
+                    if part_len == total_len {
+                        chunk_size = saved.chunk_size
+                        meta = saved
+                        loaded_resume = true
+                    }
+                }
+            }
+        }
+        let fd = std.sys.Fs.open(part_path, if loaded_resume { .ReadWrite } else { .ReadWriteCreateTrunc }) catch {
+            std.sys.IoError { kind, path: ep } => fail mh_types.classify_io_error("$ep: $kind", .None)
+        }
+        if !loaded_resume {
+            let trunc_try = try std.sys.Fs.truncate(fd, total_len)
+            if trunc_try is .Err(std.sys.IoError { kind, path: ep }) {
+                std.sys.Fs.close_quiet(move fd)
+                fail mh_types.classify_io_error("$ep: $kind", .None)
+            }
+            let mw_try = try atomic_write_bytes(meta_path, std.bytes.of_str(meta.serialize()))
+            if mw_try is .Err(err) {
+                std.sys.Fs.close_quiet(move fd)
+                fail err
+            }
+        }
+
+        let start_ms = std.sys.Clock.now() / 1_000_000
+        let session_bytes: u64 = 0
+        let num_chunks = meta.completed.len()
+        let fallback_single = false
+
+        for ci in 0..num_chunks {
+            if meta.completed[ci] { continue }
+            let start = ci * chunk_size
+            let end_incl = start + chunk_size - 1
+            if end_incl >= total_len { end_incl = total_len - 1 }
+            let expected_len = end_incl - start + 1
+            let resp_try = try fetch_bytes(net_cfg, fmt.url, fmt.headers, fmt.send_cookies, .Some("bytes=$start-$end_incl"), expected_len + 4096)
+            let resp = match resp_try {
+                .Ok(r) => r
+                .Err(err) => {
+                    std.sys.Fs.close_quiet(move fd)
+                    fail err
+                }
+            }
+            if resp.status == 403 || resp.status == 410 {
+                std.sys.Fs.close_quiet(move fd)
+                fail mh_types.PluginError.Network {
+                    message: "stream URL expired (HTTP ${resp.status})"
+                    status: .Some(resp.status)
+                    retryable: false
+                }
+            }
+            if resp.status == 200 && ci == 0 && meta.completed_bytes() == 0 {
+                fallback_single = true
+                break
+            }
+            if resp.status != 206 {
+                std.sys.Fs.close_quiet(move fd)
+                fail mh_types.PluginError.Network {
+                    message: "expected HTTP 206 for byte range $start-$end_incl, got ${resp.status}"
+                    status: .Some(resp.status)
+                    retryable: resp.status >= 500
+                }
+            }
+            if resp.header("content-range") is .Some(cr) {
+                if !validate_content_range(cr, start, end_incl, total_len) {
+                    std.sys.Fs.close_quiet(move fd)
+                    fail mh_types.PluginError.CorruptDownload { reason: "invalid Content-Range '$cr'" }
+                }
+            }
+            if resp.body.len() != expected_len {
+                std.sys.Fs.close_quiet(move fd)
+                fail mh_types.PluginError.CorruptDownload {
+                    reason: "chunk length mismatch: got ${resp.body.len()}, expected $expected_len"
+                }
+            }
+            // Write chunk directly at file offset + Ordered sync BEFORE flipping bitmap bit (strict crash consistency, O(1) RAM)
+            let wa_try = try std.sys.Fs.write_at(fd, start, resp.body)
+            if wa_try is .Err(std.sys.IoError { kind, path: ep }) {
+                std.sys.Fs.close_quiet(move fd)
+                fail mh_types.classify_io_error("$ep: $kind", .None)
+            }
+            let sy_try = try std.sys.Fs.sync(fd, .Ordered)
+            if sy_try is .Err(std.sys.IoError { kind, path: ep }) {
+                std.sys.Fs.close_quiet(move fd)
+                fail mh_types.classify_io_error("$ep: $kind", .None)
+            }
+            meta.completed[ci] = true
+            let mp_try = try atomic_write_bytes(meta_path, std.bytes.of_str(meta.serialize()))
+            if mp_try is .Err(err) {
+                std.sys.Fs.close_quiet(move fd)
+                fail err
+            }
+            session_bytes += expected_len
+            // Rate limit pacing using accurate session_bytes (fixes resume speed inflation!)
+            if opts.rate_limit_bps is .Some(bps) {
+                if bps > 0 {
+                    let elapsed_ms = (std.sys.Clock.now() / 1_000_000).saturating_sub(start_ms)
+                    let target_ms = (session_bytes * 1000) / bps
+                    if target_ms > elapsed_ms {
+                        std.sys.Clock.sleep(std.time.Duration { ns: (target_ms - elapsed_ms).to_i64() * 1_000_000 })
+                    }
+                }
+            }
+        }
+
+        std.sys.Fs.close_quiet(move fd)
+        if !fallback_single {
+            std.sys.Fs.remove(meta_path) ?? ()
+            std.sys.Fs.rename(part_path, dest_path) catch {
+                std.sys.IoError { kind, path: ep } => fail mh_types.classify_io_error("$ep: $kind", .None)
+            }
+            let v_try = try verify_file_integrity(dest_path, fmt.container, .Some(total_len))
+            if v_try is .Err(err) {
+                std.sys.Fs.remove(dest_path) ?? ()
+                fail err
+            }
+            return total_len
+        }
+    }
+
+    // Single-stream fallback (with 403/410 status preservation)
+    let resp = fetch_bytes(net_cfg, fmt.url, fmt.headers, fmt.send_cookies, .None, 256 * 1024 * 1024)?
+    if resp.status == 403 || resp.status == 410 {
+        fail mh_types.PluginError.Network {
+            message: "stream URL expired (HTTP ${resp.status})"
+            status: .Some(resp.status)
+            retryable: false
+        }
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail mh_types.PluginError.Network {
+            message: "download returned HTTP ${resp.status}"
+            status: .Some(resp.status)
+            retryable: resp.status >= 500
+        }
+    }
+    atomic_write_bytes(part_path, resp.body)?
+    let v_try = try verify_file_integrity(part_path, fmt.container, fmt.content_length)
+    if v_try is .Err(err) {
+        std.sys.Fs.remove(part_path) ?? ()
+        fail err
+    }
+    atomic_write_bytes(dest_path, resp.body)?
+    std.sys.Fs.remove(part_path) ?? ()
+    std.sys.Fs.remove(meta_path) ?? ()
+    resp.body.len()
+}
+
+/// Downloads a sidecar file (e.g. thumbnail) atomically with cleanup on failure.
+pub fn download_sidecar(
+    net_cfg: mh_net.NetConfig
+    url: str
+    dest_path: str
+    send_cookies: bool
+) -> u64 needs { http.Client, std.sys.Fs, std.sys.Clock } fails { mh_types.PluginError } {
+    let resp = fetch_bytes(net_cfg, url, [], send_cookies, .None, 8 * 1024 * 1024)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail mh_types.PluginError.Network {
+            message: "sidecar download returned HTTP ${resp.status}"
+            status: .Some(resp.status)
+            retryable: resp.status >= 500
+        }
+    }
+    atomic_write_bytes(dest_path, resp.body)?
+    resp.body.len()
+}
+
+/// Downloads matching subtitle tracks (with VTT -> JSON3 fallback, VTT -> SRT, and empty-cue guard).
+pub fn download_subtitles(
+    net_cfg: mh_net.NetConfig
+    tracks: [mh_types.SubtitleTrack]
+    base_stem_path: str
+    sub_langs: str
+    sub_format: str
+    write_manual: bool
+    write_auto: bool
+    sleep_ms: u64
+) -> SubtitleDownloadResult needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let result = SubtitleDownloadResult {}
+    let want_fmt = std.text.ascii_lower_str(sub_format.trim())
+    if want_fmt.is_empty() { want_fmt = "vtt" }
+    let manual_langs: Set<str> = []
+    for t in tracks {
+        if !t.is_auto { manual_langs.insert(std.text.ascii_lower_str(t.lang)) }
+    }
+    let eff_sleep = sleep_ms
+    let first = true
+    for t in tracks {
+        if t.is_auto && !write_auto { continue }
+        if !t.is_auto && !write_manual { continue }
+        if !sub_lang_matches(t.lang, sub_langs, t.is_auto, t.name) { continue }
+        if !first && eff_sleep > 0 { std.sys.Clock.sleep(std.time.Duration { ns: eff_sleep.to_i64() * 1_000_000 }) }
+        first = false
+
+        let url = if want_fmt == "json3" {
+            mh_core.set_query_param(t.url, "fmt", "json3")
+        } else {
+            mh_core.set_query_param(t.url, "fmt", "vtt")
+        }
+        let body_opt: Option<str> = .None
+        let resp_try = try fetch_bytes(net_cfg, url, [], t.send_cookies, .None, 8 * 1024 * 1024)
+        match resp_try {
+            .Ok(resp) => {
+                if resp.status == 429 {
+                    eff_sleep = if eff_sleep * 2 > 10_000 { 10_000 } else { eff_sleep * 2 }
+                    result.warnings.push("subtitle ${t.lang}: HTTP 429 rate limited")
+                    continue
+                }
+                if resp.status >= 200 && resp.status < 300 {
+                    let txt = std.text.from_utf8_slice(resp.body) ?? ""
+                    body_opt = .Some(txt)
+                    if eff_sleep > sleep_ms { eff_sleep = eff_sleep / 2; if eff_sleep < sleep_ms { eff_sleep = sleep_ms } }
+                }
+            }
+            .Err(err) => {
+                if err is .RateLimited { .. } {
+                    eff_sleep = if eff_sleep * 2 > 10_000 { 10_000 } else { eff_sleep * 2 }
+                }
+                result.warnings.push("subtitle ${t.lang}: ${err.summary()}")
+                continue
+            }
+        }
+
+        let final_text = ""
+        if want_fmt == "json3" {
+            final_text = body_opt ?? ""
+        } else {
+            let vtt_text = body_opt ?? ""
+            if vtt_text.is_empty() || !looks_like_webvtt(vtt_text) {
+                let j3_url = mh_core.set_query_param(t.url, "fmt", "json3")
+                if (try fetch_bytes(net_cfg, j3_url, [], t.send_cookies, .None, 8 * 1024 * 1024)).ok() is .Some(jr) {
+                    if jr.status >= 200 && jr.status < 300 {
+                        let j3 = std.text.from_utf8_slice(jr.body) ?? ""
+                        vtt_text = json3_to_vtt(j3) ?? ""
+                    }
+                }
+            }
+            if vtt_text.is_empty() || !looks_like_webvtt(vtt_text) {
+                result.warnings.push("subtitle ${t.lang}: empty or cue-less subtitle skipped")
+                continue
+            }
+            final_text = if want_fmt == "srt" { vtt_to_srt(vtt_text) } else { vtt_text }
+        }
+        if final_text.trim().is_empty() {
+            result.warnings.push("subtitle ${t.lang}: converted output was empty")
+            continue
+        }
+        let auto_tag = if t.is_auto && write_manual && manual_langs.contains(std.text.ascii_lower_str(t.lang)) {
+            ".auto"
+        } else {
+            ""
+        }
+        let out_path = "$base_stem_path.${t.lang}$auto_tag.$want_fmt"
+        let w_try = try atomic_write_bytes(out_path, std.bytes.of_str(final_text))
+        match w_try {
+            .Ok(_) => result.saved.push(out_path)
+            .Err(err) => result.warnings.push("subtitle ${t.lang}: ${err.summary()}")
+        }
+    }
+    result
+}
+
+priv fn fetch_hls_key(
+    net_cfg: mh_net.NetConfig
+    fmt: mh_types.MediaFormat
+    uri: str
+) -> [u8; 16] needs { http.Client, std.sys.Clock } fails { mh_types.PluginError } {
+    let kr = fetch_bytes(net_cfg, uri, fmt.headers, fmt.send_cookies, .None, 4096)?
+    if kr.status < 200 || kr.status >= 300 {
+        fail mh_types.PluginError.Network {
+            message: "HLS key fetch returned HTTP ${kr.status}"
+            status: .Some(kr.status)
+            retryable: kr.status >= 500
+        }
+    }
+    if kr.body.len() != 16 {
+        fail mh_types.PluginError.CorruptDownload {
+            reason: "HLS AES-128 key must be 16 bytes, got ${kr.body.len()}"
+        }
+    }
+    let key: [u8; 16] = [0; 16]
+    for i in 0..16 { key[i] = kr.body[i] }
+    key
+}
+
+priv fn fetch_hls_segments(
+    net_cfg: mh_net.NetConfig
+    fmt: mh_types.MediaFormat
+    segs: [mh_core.HlsSegment]
+    last_seq: Option<u64>
+    mut acc: std.bytes.Bytes
+) -> (u64, Option<u64>) needs { http.Client, std.sys.Clock } fails { mh_types.PluginError } {
+    let wrote: u64 = 0
+    let cur_last = last_seq
+    let cached_key_uri = ""
+    let cached_key: Option<[u8; 16]> = .None
+    for seg in segs {
+        if cur_last is .Some(ls) {
+            if seg.sequence <= ls { continue }
+        }
+        let rh: Option<str> = if seg.byte_range is .Some(br) {
+            .Some("bytes=${br.offset}-${br.offset + br.length - 1}")
+        } else {
+            .None
+        }
+        let sr = fetch_bytes(net_cfg, seg.url, fmt.headers, fmt.send_cookies, rh, 64 * 1024 * 1024)?
+        if sr.status < 200 || sr.status >= 300 {
+            fail mh_types.PluginError.Network {
+                message: "HLS segment HTTP ${sr.status}"
+                status: .Some(sr.status)
+                retryable: sr.status >= 500
+            }
+        }
+        let payload = sr.body
+        if seg.key is .Some(k) {
+            if std.text.eq_ignore_ascii_case(k.method, "AES-128") {
+                let .Some(k_uri) = k.uri.clone() else {
+                    fail mh_types.PluginError.Parse { context: "HLS", message: "AES-128 key missing URI" }
+                }
+                let key_bytes: [u8; 16] = if cached_key_uri == k_uri && cached_key is .Some(ck) {
+                    ck
+                } else {
+                    let fetched = fetch_hls_key(net_cfg, fmt, k_uri)?
+                    cached_key_uri = k_uri
+                    cached_key = .Some(fetched)
+                    fetched
+                }
+                let iv = k.iv ?? hls_seq_iv(seg.sequence)
+                payload = decrypt_aes128_cbc_pkcs7(payload, key_bytes, iv)?
+            } else if !std.text.eq_ignore_ascii_case(k.method, "NONE") {
+                fail mh_types.PluginError.Unavailable { reason: "unsupported HLS encryption method '${k.method}'" }
+            }
+        }
+        acc.push_bytes(payload)
+        wrote += payload.len()
+        cur_last = .Some(seg.sequence)
+    }
+    (wrote, cur_last)
+}
+
+/// Downloads an HLS VOD or live media playlist (supports `#EXT-X-MAP`, `#EXT-X-BYTERANGE`,
+/// `#EXT-X-MEDIA-SEQUENCE` deduplication, and `live_max_duration_secs` / stall timeout).
+pub fn download_hls_format(
+    net_cfg: mh_net.NetConfig
+    fmt: mh_types.MediaFormat
+    dest_path: str
+    opts: DownloadOptions
+) -> u64 needs { http.Client, std.sys.Fs, std.sys.Clock } fails { mh_types.PluginError } {
+    let resp = fetch_bytes(net_cfg, fmt.url, fmt.headers, fmt.send_cookies, .None, 8 * 1024 * 1024)?
+    if resp.status == 403 || resp.status == 410 {
+        fail mh_types.PluginError.Network {
+            message: "HLS playlist expired (HTTP ${resp.status})"
+            status: .Some(resp.status)
+            retryable: false
+        }
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail mh_types.PluginError.Network {
+            message: "HLS playlist returned HTTP ${resp.status}"
+            status: .Some(resp.status)
+            retryable: resp.status >= 500
+        }
+    }
+    let body = resp.text()?
+    let playlist = mh_core.parse_m3u8(body, resp.final_url)?
+    let media: mh_core.MediaPlaylist = match playlist {
+        .Media(m) => m
+        .Master(master) => {
+            if master.variants.is_empty() {
+                fail mh_types.PluginError.Unavailable { reason: "HLS master playlist has no variants" }
+            }
+            let v_url = master.variants[0].url.clone()
+            let r2 = fetch_bytes(net_cfg, v_url, fmt.headers, fmt.send_cookies, .None, 8 * 1024 * 1024)?
+            let p2 = mh_core.parse_m3u8(r2.text()?, r2.final_url)?
+            match p2 {
+                .Media(m2) => m2
+                .Master(_) => fail mh_types.PluginError.Parse { context: "HLS", message: "nested master playlist" }
+            }
+        }
+    }
+
+    if media.encrypted_method is .Some(method) {
+        if !std.text.eq_ignore_ascii_case(method, "AES-128") {
+            fail mh_types.PluginError.Unavailable { reason: "unsupported HLS encryption method '$method'" }
+        }
+    }
+
+    let acc = std.bytes.Bytes.new()
+    if media.init_segment_url is .Some(init_url) {
+        let range_h: Option<str> = if media.init_segment_byte_range is .Some(br) {
+            .Some("bytes=${br.offset}-${br.offset + br.length - 1}")
+        } else { .None }
+        let ir = fetch_bytes(net_cfg, init_url, fmt.headers, fmt.send_cookies, range_h, 32 * 1024 * 1024)?
+        if ir.status < 200 || ir.status >= 300 {
+            fail mh_types.PluginError.Network { message: "HLS init segment HTTP ${ir.status}", status: .Some(ir.status), retryable: false }
+        }
+        let init_payload = ir.body
+        if media.init_segment_key is .Some(ik) {
+            if std.text.eq_ignore_ascii_case(ik.method, "AES-128") {
+                if ik.uri.clone() is .Some(iu) {
+                    let kb = fetch_hls_key(net_cfg, fmt, iu)?
+                    let iv = ik.iv ?? hls_seq_iv(media.media_sequence)
+                    init_payload = decrypt_aes128_cbc_pkcs7(init_payload, kb, iv)?
+                }
+            }
+        }
+        acc.push_bytes(init_payload)
+    }
+
+    if media.is_endlist {
+        let _ = fetch_hls_segments(net_cfg, fmt, media.segments, .None, mut acc)?
+    } else {
+        // Live HLS polling loop honoring live_max_duration_secs & stall timeout
+        let started_ms = std.sys.Clock.now() / 1_000_000
+        let last_progress_ms = started_ms
+        let last_seq: Option<u64> = .None
+        let (_, seq1) = fetch_hls_segments(net_cfg, fmt, media.segments, last_seq, mut acc)?
+        last_seq = seq1
+        let max_ms = (opts.live_max_duration_secs ?? 60).saturating_mul(1000)
+        let stall_ms = (opts.live_stall_timeout_secs ?? 120).saturating_mul(1000)
+        let poll_ms = opts.live_poll_interval_ms ?? ((media.target_duration ?? 4.0) * 1000.0).round().to_u64()
+        if poll_ms < 1000 { poll_ms = 1000 }
+        if poll_ms > 15_000 { poll_ms = 15_000 }
+        loop {
+            let now_ms = std.sys.Clock.now() / 1_000_000
+            if now_ms.saturating_sub(started_ms) >= max_ms { break }
+            if now_ms.saturating_sub(last_progress_ms) >= stall_ms { break }
+            std.sys.Clock.sleep(std.time.Duration { ns: poll_ms.to_i64() * 1_000_000 })
+            let pr = (try fetch_bytes(net_cfg, fmt.url, fmt.headers, fmt.send_cookies, .None, 8 * 1024 * 1024)).ok() ?? continue
+            if pr.status < 200 || pr.status >= 300 { continue }
+            let pt = (try pr.text()).ok() ?? continue
+            let next_p = (try mh_core.parse_m3u8(pt, pr.final_url)).ok() ?? continue
+            let .Media(nm) = next_p else { continue }
+            let (w, s2) = fetch_hls_segments(net_cfg, fmt, nm.segments, last_seq, mut acc)?
+            if w > 0 { last_progress_ms = std.sys.Clock.now() / 1_000_000 }
+            last_seq = s2
+            if nm.is_endlist { break }
+        }
+    }
+
+    let final_bytes = std.bytes.Bytes.into_vec(move acc)
+    let container_tag = if media.init_segment_url.is_some() { "mp4" } else { "hls" }
+    atomic_write_bytes(dest_path, final_bytes)?
+    let v_try = try verify_file_integrity(dest_path, container_tag, .None)
+    if v_try is .Err(err) {
+        std.sys.Fs.remove(dest_path) ?? ()
+        fail err
+    }
+    final_bytes.len()
+}

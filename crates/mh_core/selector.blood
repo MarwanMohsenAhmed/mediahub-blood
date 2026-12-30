@@ -1,0 +1,475 @@
+/// Format selection engine supporting presets (`best`, `progressive`, `audio`, `720p`),
+/// explicit IDs/pairs (`137+251`), `--audio-lang`, `--audio-codec`, `--weak-pc` (avoid AV1),
+/// and multi-audio default-language & non-DRC prioritization.
+namespace mh_core
+
+/// Audio codec ranking preference matching mediahub-rs `AudioCodecPref`.
+@derive(Copy, Eq, Show)
+pub enum AudioCodecPref {
+    Auto
+    Opus
+    Aac
+    Mp3
+    Flac
+}
+
+pub fn AudioCodecPref.parse(input: str) -> AudioCodecPref fails { mh_types.PluginError } {
+    match std.text.ascii_lower_str(input.trim()) {
+        "" | "auto" | "copy" => AudioCodecPref.Auto
+        "opus" => AudioCodecPref.Opus
+        "aac" | "m4a" | "mp4a" => AudioCodecPref.Aac
+        "mp3" => AudioCodecPref.Mp3
+        "flac" => AudioCodecPref.Flac
+        other => fail mh_types.PluginError.Other {
+            message: "unknown audio codec '$other' (expected: copy, auto, opus, aac, m4a, mp3, flac)"
+        }
+    }
+}
+
+/// Video codec ranking preference (`AvoidAv1` enabled by `--weak-pc`).
+@derive(Copy, Eq, Show)
+pub enum VideoCodecPref {
+    Auto
+    AvoidAv1
+}
+
+/// Returns true if the format's video codec is AV1 (`av01*`).
+pub fn is_av1_codec(fmt: mh_types.MediaFormat) -> bool {
+    if fmt.video_codec is .Some(c) {
+        std.text.ascii_lower_str(c.trim()).starts_with("av01")
+    } else {
+        false
+    }
+}
+
+/// Format selection presets and explicit format ID selectors.
+@derive(Eq, Show)
+pub enum FormatPreset {
+    Best
+    Progressive
+    AudioOnly
+    MaxHeight { height: u32 }
+    FormatId { id: str }
+    FormatPair { video_id: str, audio_id: str }
+}
+
+priv fn is_valid_format_id_spec(spec: str) -> bool {
+    if spec.is_empty() { return false }
+    let first = spec.byte(0)
+    let starts_ok = (first >= '0' && first <= '9') || spec.starts_with("hls-")
+    if !starts_ok { return false }
+    for i in 0..spec.len() {
+        let b = spec.byte(i)
+        if !(is_ascii_alnum(b) || b == '-' || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+pub fn FormatPreset.parse(input: str) -> FormatPreset fails { mh_types.PluginError } {
+    let norm = std.text.ascii_lower_str(input.trim())
+    match norm {
+        "" | "best" | "bestvideo+bestaudio" => return FormatPreset.Best
+        "progressive" | "single" | "muxed" => return FormatPreset.Progressive
+        "audio" | "bestaudio" | "audio-only" => return FormatPreset.AudioOnly
+        _ => ()
+    }
+    let plus = norm.find("+") catch { std.NotFound => std.u64.MAX }
+    if plus != std.u64.MAX {
+        let vv: view str = norm[..plus]
+        let v = vv.to_owned().trim()
+        let av: view str = norm[(plus + 1)..]
+        let a = av.to_owned().trim()
+        if is_valid_format_id_spec(v) && is_valid_format_id_spec(a) {
+            return FormatPreset.FormatPair { video_id: v, audio_id: a }
+        }
+        fail mh_types.PluginError.Other {
+            message: "invalid format pair '$input' (expected: <video_id>+<audio_id>, e.g. 137+251)"
+        }
+    }
+    if norm.ends_with("p") && norm.len() > 1 {
+        let dv: view str = norm[..(norm.len() - 1)]
+        let h = std.num.parse_u64(dv.to_owned()) catch { _ => 0 }
+        if h >= 144 && h <= 16384 {
+            return FormatPreset.MaxHeight { height: h.to_u32() }
+        }
+    }
+    let num = std.num.parse_u64(norm) catch { _ => 0 }
+    if num == 144 || num == 240 || num == 360 || num == 480 || num == 720
+        || num == 1080 || num == 1440 || num == 2160 || num == 4320
+    {
+        return FormatPreset.MaxHeight { height: num.to_u32() }
+    }
+    if is_valid_format_id_spec(norm) {
+        return FormatPreset.FormatId { id: norm }
+    }
+    fail mh_types.PluginError.Other {
+        message: "unknown format preset '$input' (expected: best, progressive, audio, <height>p, <id>, or <vid>+<aid>)"
+    }
+}
+
+/// Output of `select_formats`: either a single stream or a video+audio pair to mux.
+@derive(Show)
+pub enum SelectedStream {
+    Progressive { format: mh_types.MediaFormat }
+    VideoAndAudio { video: mh_types.MediaFormat, audio: mh_types.MediaFormat }
+    AudioOnly { format: mh_types.MediaFormat }
+}
+
+/// Composite video ranking tuple comparison (returns Ordering).
+priv fn cmp_video(a: mh_types.MediaFormat, b: mh_types.MediaFormat) -> Ordering {
+    let ha = a.height ?? 0
+    let hb = b.height ?? 0
+    let c1 = ha.cmp(hb)
+    if !(c1 is .Equal) { return c1 }
+
+    let fa = (a.fps ?? 0.0).round().to_u32()
+    let fb = (b.fps ?? 0.0).round().to_u32()
+    let c2 = fa.cmp(fb)
+    if !(c2 is .Equal) { return c2 }
+
+    let cra = video_codec_rank_preset(a.video_codec)
+    let crb = video_codec_rank_preset(b.video_codec)
+    let c3 = cra.cmp(crb)
+    if !(c3 is .Equal) { return c3 }
+
+    let cta = container_rank(a.container)
+    let ctb = container_rank(b.container)
+    let c4 = cta.cmp(ctb)
+    if !(c4 is .Equal) { return c4 }
+
+    let ba = a.bitrate_bps ?? 0
+    let bb = b.bitrate_bps ?? 0
+    ba.cmp(bb)
+}
+
+priv fn video_codec_rank_preset(vc: Option<str>) -> u8 {
+    let .Some(c) = vc else { return 0 }
+    let lc = std.text.ascii_lower_str(c)
+    if lc.starts_with("avc1") { 3 }
+    else if lc.starts_with("vp9") || lc.starts_with("vp09") { 2 }
+    else if lc.starts_with("av01") { 1 }
+    else { 0 }
+}
+
+priv fn container_rank(c: str) -> u8 {
+    let lc = std.text.ascii_lower_str(c)
+    if lc == "mp4" { 2 }
+    else if lc == "webm" { 1 }
+    else { 0 }
+}
+
+priv fn audio_codec_rank_preset(fmt: mh_types.MediaFormat, pref: AudioCodecPref) -> u8 {
+    let codec = std.text.ascii_lower_str(fmt.audio_codec ?? "")
+    let is_opus = codec.starts_with("opus")
+    let is_aac = codec.starts_with("mp4a") || std.text.eq_ignore_ascii_case(fmt.container, "m4a")
+    match pref {
+        .Aac => {
+            if is_aac { 3 } else if is_opus { 2 } else { 1 }
+        }
+        _ => {
+            if is_opus { 3 } else if is_aac { 2 } else { 1 }
+        }
+    }
+}
+
+priv fn cmp_audio(a: mh_types.MediaFormat, b: mh_types.MediaFormat, pref: AudioCodecPref) -> Ordering {
+    let da: u8 = if a.is_default_audio { 1 } else { 0 }
+    let db: u8 = if b.is_default_audio { 1 } else { 0 }
+    let c1 = da.cmp(db)
+    if !(c1 is .Equal) { return c1 }
+
+    let na: u8 = if !a.is_drc { 1 } else { 0 }
+    let nb: u8 = if !b.is_drc { 1 } else { 0 }
+    let c2 = na.cmp(nb)
+    if !(c2 is .Equal) { return c2 }
+
+    let c3 = audio_codec_rank_preset(a, pref).cmp(audio_codec_rank_preset(b, pref))
+    if !(c3 is .Equal) { return c3 }
+
+    let c4 = (a.bitrate_bps ?? 0).cmp(b.bitrate_bps ?? 0)
+    if !(c4 is .Equal) { return c4 }
+
+    (a.audio_sample_rate ?? 0).cmp(b.audio_sample_rate ?? 0)
+}
+
+priv fn format_matches_audio_lang(fmt: mh_types.MediaFormat, requested: str) -> bool {
+    let req = std.text.ascii_lower_str(requested.trim())
+    if req.is_empty() || req == "any" || req == "*" { return true }
+    if req == "orig" || req == "original" || req == "default" {
+        return fmt.is_default_audio
+    }
+    let .Some(lang) = fmt.language else { return false }
+    let lower = std.text.ascii_lower_str(lang.trim())
+    lower == req || lower.starts_with("$req-") || lower.starts_with("${req}_")
+}
+
+priv fn find_by_format_id(formats: [mh_types.MediaFormat], id: str) -> Option<mh_types.MediaFormat> {
+    // Prefer exact match (direct before HLS), then case-insensitive exact match.
+    let best: Option<mh_types.MediaFormat> = .None
+    for f in formats {
+        if f.format_id == id {
+            if !f.is_hls { return .Some(f.clone()) }
+            if best.is_none() { best = .Some(f.clone()) }
+        }
+    }
+    if best.is_some() { return best }
+    for f in formats {
+        if std.text.eq_ignore_ascii_case(f.format_id, id) {
+            if !f.is_hls { return .Some(f.clone()) }
+            if best.is_none() { best = .Some(f.clone()) }
+        }
+    }
+    best
+}
+
+priv fn pick_best_video_only(
+    formats: [mh_types.MediaFormat]
+    max_height: Option<u32>
+    video_pref: VideoCodecPref
+) -> Option<mh_types.MediaFormat> {
+    let best_non_av1: Option<mh_types.MediaFormat> = .None
+    let best_any: Option<mh_types.MediaFormat> = .None
+    for f in formats {
+        if !f.is_video_only() { continue }
+        if max_height is .Some(limit) {
+            let .Some(h) = f.height else { continue }
+            if h > limit { continue }
+        }
+        if best_any is .Some(cur) {
+            if cmp_video(f, cur) is .Greater { best_any = .Some(f.clone()) }
+        } else {
+            best_any = .Some(f.clone())
+        }
+        if !is_av1_codec(f) {
+            if best_non_av1 is .Some(cur) {
+                if cmp_video(f, cur) is .Greater { best_non_av1 = .Some(f.clone()) }
+            } else {
+                best_non_av1 = .Some(f.clone())
+            }
+        }
+    }
+    if video_pref is .AvoidAv1 && best_non_av1.is_some() {
+        return best_non_av1
+    }
+    best_any
+}
+
+priv fn pick_best_progressive(
+    formats: [mh_types.MediaFormat]
+    max_height: Option<u32>
+    audio_lang: Option<str>
+    video_pref: VideoCodecPref
+) -> Option<mh_types.MediaFormat> {
+    let has_direct_prog = false
+    for f in formats {
+        if !f.is_hls && f.is_progressive() {
+            has_direct_prog = true
+            break
+        }
+    }
+    let best_non_av1: Option<mh_types.MediaFormat> = .None
+    let best_any: Option<mh_types.MediaFormat> = .None
+    for f in formats {
+        if has_direct_prog && f.is_hls { continue }
+        if !f.is_progressive() || f.format_id == "hls" { continue }
+        if audio_lang is .Some(lang) {
+            if !format_matches_audio_lang(f, lang) { continue }
+        }
+        if max_height is .Some(limit) {
+            if f.height is .Some(h) {
+                if h > limit { continue }
+            }
+        }
+        if best_any is .Some(cur) {
+            if cmp_video(f, cur) is .Greater { best_any = .Some(f.clone()) }
+        } else {
+            best_any = .Some(f.clone())
+        }
+        if !is_av1_codec(f) {
+            if best_non_av1 is .Some(cur) {
+                if cmp_video(f, cur) is .Greater { best_non_av1 = .Some(f.clone()) }
+            } else {
+                best_non_av1 = .Some(f.clone())
+            }
+        }
+    }
+    if video_pref is .AvoidAv1 && best_non_av1.is_some() {
+        return best_non_av1
+    }
+    best_any
+}
+
+priv fn pick_best_audio(
+    formats: [mh_types.MediaFormat]
+    audio_lang: Option<str>
+    audio_pref: AudioCodecPref
+) -> Option<mh_types.MediaFormat> {
+    let best: Option<mh_types.MediaFormat> = .None
+    for f in formats {
+        if !f.is_audio_only() { continue }
+        if audio_lang is .Some(lang) {
+            if !format_matches_audio_lang(f, lang) { continue }
+        }
+        if best is .Some(cur) {
+            if cmp_audio(f, cur, audio_pref) is .Greater { best = .Some(f.clone()) }
+        } else {
+            best = .Some(f.clone())
+        }
+    }
+    best
+}
+
+priv fn select_from_pool(
+    pool: [mh_types.MediaFormat]
+    preset: FormatPreset
+    audio_lang: Option<str>
+    audio_pref: AudioCodecPref
+    video_pref: VideoCodecPref
+) -> SelectedStream fails { mh_types.PluginError } {
+    match preset {
+        .Progressive => {
+            if pick_best_progressive(pool, .None, audio_lang, video_pref) is .Some(p) {
+                return SelectedStream.Progressive { format: p }
+            }
+            fail mh_types.PluginError.Unavailable {
+                reason: "no progressive (single-file video+audio) format available from JS-less clients; use 360p or best (requires ffmpeg)"
+            }
+        }
+        .AudioOnly => {
+            if pick_best_audio(pool, audio_lang, audio_pref) is .Some(a) {
+                return SelectedStream.AudioOnly { format: a }
+            }
+            if pick_best_progressive(pool, .None, audio_lang, video_pref) is .Some(p) {
+                return SelectedStream.AudioOnly { format: p }
+            }
+            fail mh_types.PluginError.Unavailable { reason: "no audio format available" }
+        }
+        .Best => pick_best_video_and_audio(pool, .None, audio_lang, audio_pref, video_pref)?
+        .MaxHeight(h) => pick_best_video_and_audio(pool, .Some(h), audio_lang, audio_pref, video_pref)?
+        _ => fail mh_types.PluginError.Unavailable { reason: "format ID selection handled at top level" }
+    }
+}
+
+priv fn pick_best_video_and_audio(
+    pool: [mh_types.MediaFormat]
+    max_height: Option<u32>
+    audio_lang: Option<str>
+    audio_pref: AudioCodecPref
+    video_pref: VideoCodecPref
+) -> SelectedStream fails { mh_types.PluginError } {
+    let best_v = pick_best_video_only(pool, max_height, video_pref)
+    let best_a = pick_best_audio(pool, audio_lang, audio_pref)
+    let best_p = pick_best_progressive(pool, max_height, audio_lang, video_pref)
+    if best_v is .Some(v) && best_a is .Some(a) {
+        if audio_pref is .Auto {
+            if best_p is .Some(p) {
+                if !(cmp_video(p, v) is .Less) {
+                    return SelectedStream.Progressive { format: p }
+                }
+            }
+        }
+        return SelectedStream.VideoAndAudio { video: v, audio: a }
+    }
+    if best_p is .Some(p) {
+        return SelectedStream.Progressive { format: p }
+    }
+    let reason = if max_height is .Some(h) {
+        "no playable video format found at or below ${h}p"
+    } else {
+        "no playable video format found"
+    }
+    fail mh_types.PluginError.Unavailable { reason }
+}
+
+priv fn collect_available_audio_langs(formats: [mh_types.MediaFormat]) -> Vec<str> {
+    let seen: Set<str> = []
+    let out: Vec<str> = []
+    for f in formats {
+        if !f.has_audio { continue }
+        if f.language is .Some(l) {
+            let t = l.trim()
+            if !t.is_empty() && seen.insert(t.clone()) {
+                out.push(t)
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn select_formats(formats: [mh_types.MediaFormat], preset: FormatPreset) -> SelectedStream fails { mh_types.PluginError } {
+    select_formats_with_prefs(formats, preset, .None, .Auto, .Auto)?
+}
+
+pub fn select_formats_with_prefs(
+    formats: [mh_types.MediaFormat]
+    preset: FormatPreset
+    audio_lang: Option<str>
+    audio_pref: AudioCodecPref
+    video_pref: VideoCodecPref
+) -> SelectedStream fails { mh_types.PluginError } {
+    let lang: Option<str> = if audio_lang is .Some(raw) {
+        let t = raw.trim()
+        if t.is_empty() { .None } else { .Some(t) }
+    } else {
+        .None
+    }
+
+    match preset {
+        .FormatId(id) => {
+            let found = find_by_format_id(formats, id) ?? fail mh_types.PluginError.Unavailable {
+                reason: "format '$id' not found in extracted streams"
+            }
+            if found.is_audio_only() {
+                return SelectedStream.AudioOnly { format: found }
+            }
+            return SelectedStream.Progressive { format: found }
+        }
+        .FormatPair { video_id, audio_id } => {
+            let v = find_by_format_id(formats, video_id) ?? fail mh_types.PluginError.Unavailable {
+                reason: "video format '$video_id' not found in extracted streams"
+            }
+            let a = find_by_format_id(formats, audio_id) ?? fail mh_types.PluginError.Unavailable {
+                reason: "audio format '$audio_id' not found in extracted streams"
+            }
+            return SelectedStream.VideoAndAudio { video: v, audio: a }
+        }
+        _ => ()
+    }
+
+    let direct: Vec<mh_types.MediaFormat> = []
+    let hls_expanded: Vec<mh_types.MediaFormat> = []
+    let hls_all: Vec<mh_types.MediaFormat> = []
+    for f in formats {
+        if !f.is_hls {
+            direct.push(f.clone())
+        } else {
+            hls_all.push(f.clone())
+            if f.format_id != "hls" {
+                hls_expanded.push(f.clone())
+            }
+        }
+    }
+
+    if !direct.is_empty() {
+        let d_try = try select_from_pool(direct, preset, lang, audio_pref, video_pref)
+        if d_try is .Ok(sel) { return sel }
+    }
+    if !hls_expanded.is_empty() {
+        let h_try = try select_from_pool(hls_expanded, preset, lang, audio_pref, video_pref)
+        if h_try is .Ok(sel) { return sel }
+    }
+    if lang.is_none() && !hls_all.is_empty() {
+        return select_from_pool(hls_all, preset, .None, audio_pref, video_pref)?
+    }
+    if lang is .Some(req_lang) {
+        let avail = collect_available_audio_langs(formats)
+        let avail_str = if avail.is_empty() { "none tagged" } else { std.text.join(avail, ", ") }
+        fail mh_types.PluginError.Unavailable {
+            reason: "no audio track matching language '$req_lang' (available: $avail_str)"
+        }
+    }
+    fail mh_types.PluginError.Unavailable { reason: "no downloadable formats available" }
+}

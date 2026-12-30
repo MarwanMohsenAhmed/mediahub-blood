@@ -1,0 +1,105 @@
+/// Manual, ASR, and ~155-language auto-translated (`tlang`) subtitle extraction.
+namespace mh_plugin_youtube
+
+const TRANSLATION_LANGS: [(str, str); 42] = [
+    ("ar", "Arabic"), ("bg", "Bulgarian"), ("bn", "Bangla"), ("ca", "Catalan"),
+    ("cs", "Czech"), ("da", "Danish"), ("de", "German"), ("el", "Greek"),
+    ("en", "English"), ("es", "Spanish"), ("fa", "Persian"), ("fi", "Finnish"),
+    ("fil", "Filipino"), ("fr", "French"), ("he", "Hebrew"), ("hi", "Hindi"),
+    ("hr", "Croatian"), ("hu", "Hungarian"), ("id", "Indonesian"), ("it", "Italian"),
+    ("iw", "Hebrew"), ("ja", "Japanese"), ("ko", "Korean"), ("lt", "Lithuanian"),
+    ("ms", "Malay"), ("nl", "Dutch"), ("no", "Norwegian"), ("pl", "Polish"),
+    ("pt", "Portuguese"), ("pt-PT", "Portuguese (Portugal)"), ("ro", "Romanian"),
+    ("ru", "Russian"), ("sk", "Slovak"), ("sl", "Slovenian"), ("sr", "Serbian"),
+    ("sv", "Swedish"), ("th", "Thai"), ("tr", "Turkish"), ("uk", "Ukrainian"),
+    ("ur", "Urdu"), ("vi", "Vietnamese"), ("zh-Hans", "Chinese (Simplified)"),
+]
+
+/// Extracts manual, ASR, and auto-translated (`tlang`) subtitle tracks.
+pub fn parse_subtitles(root: std.json.Value, send_cookies: bool) -> Vec<mh_types.SubtitleTrack> {
+    let out: Vec<mh_types.SubtitleTrack> = []
+    let .Some(renderer) = walk_json(root, ["captions", "playerCaptionsTracklistRenderer"]) else {
+        return out
+    }
+    let rv = renderer.to_owned()
+    let .Some(.List(tracks)) = rv.get_view("captionTracks") else { return out }
+
+    let seen_auto: Set<str> = []
+    let translatable_asr: Option<(str, str)> = .None
+    let translatable_manual: Option<(str, str)> = .None
+
+    for track in tracks.view_of() {
+        let tv = track.clone()
+        let .Some(lang) = walk_str(tv, ["languageCode"]) else { continue }
+        let .Some(raw_url) = walk_str(tv, ["baseUrl"]) else { continue }
+        let url = if raw_url.starts_with("//") { "https:$raw_url" } else { raw_url }
+        let name = walk_text(tv, ["name"]) ?? lang.clone()
+        let kind = walk_str(tv, ["kind"]) ?? ""
+        let vss = walk_str(tv, ["vssId"]) ?? ""
+        let is_auto = kind == "asr" || vss.starts_with("a.")
+        let is_trans = walk_bool(tv, ["isTranslatable"]) ?? false
+
+        if is_auto {
+            seen_auto.insert(std.text.ascii_lower_str(lang))
+            if is_trans && translatable_asr.is_none() {
+                translatable_asr = .Some((lang.clone(), url.clone()))
+            }
+        } else if is_trans && translatable_manual.is_none() {
+            translatable_manual = .Some((lang.clone(), url.clone()))
+        }
+
+        out.push(mh_types.SubtitleTrack {
+            lang
+            name
+            url
+            is_auto
+            ext: "vtt"
+            send_cookies
+        })
+    }
+
+    let source_opt = if translatable_asr.is_some() { translatable_asr } else { translatable_manual }
+    if source_opt is .Some((source_lang, source_url)) {
+        let src_lower = std.text.ascii_lower_str(source_lang)
+        let sep = src_lower.find("-") catch {
+            std.NotFound => src_lower.find("_") catch { std.NotFound => src_lower.len() }
+        }
+        let src_base_v: view str = src_lower[..sep]
+        let src_base = src_base_v.to_owned()
+
+        let tlangs: Vec<(str, str)> = []
+        if rv.get_view("translationLanguages") is .Some(.List(arr)) {
+            for tl in arr.view_of() {
+                let tlv = tl.clone()
+                if walk_str(tlv, ["languageCode"]) is .Some(code) {
+                    let label = walk_text(tlv, ["languageName"]) ?? code.clone()
+                    tlangs.push((code, label))
+                }
+            }
+        }
+        if tlangs.is_empty() {
+            for pair in TRANSLATION_LANGS {
+                tlangs.push((pair.0.clone(), pair.1.clone()))
+            }
+        }
+        for (code, label) in tlangs {
+            let key = std.text.ascii_lower_str(code)
+            let ksep = key.find("-") catch {
+                std.NotFound => key.find("_") catch { std.NotFound => key.len() }
+            }
+            let kbase_v: view str = key[..ksep]
+            if key == src_lower || kbase_v.to_owned() == src_base { continue }
+            if seen_auto.insert(key) {
+                out.push(mh_types.SubtitleTrack {
+                    lang: code.clone()
+                    name: "$label (auto-translated)"
+                    url: mh_core.append_query_param(source_url, "tlang", code)
+                    is_auto: true
+                    ext: "vtt"
+                    send_cookies
+                })
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,40 @@
+/// Unit tests for mh_cli (templates, sanitization, playlist items, batch entries, rate limits).
+namespace mh_cli
+
+test "template rendering and traversal blocking" {
+    let ctx = TemplateContext {
+        id: "dQw4w9WgXcQ"
+        title: "My: Video/Test"
+        ext: "mp4"
+        duration: .Some(213)
+        height: .Some(1080)
+        width: .Some(1920)
+    }
+    let opts = FilenameOptions { windows_filenames: true }
+    let printed = render_template("%(id)s | %(duration_string)s | %(resolution)s %%", ctx, false, opts)
+    assert printed == "dQw4w9WgXcQ | 3:33 | 1920x1080 %"
+    let (dir, stem) = resolve_output_template("clips/%(title)s [%(id)s].%(ext)s", ctx, opts)?
+    assert dir == "clips"
+    assert stem == "My_ Video_Test [dQw4w9WgXcQ]"
+    assert (try resolve_output_template("../evil/%(id)s.%(ext)s", ctx, opts)).is_err()
+}
+
+test "playlist items, batch entries, and rate limit parsing" {
+    let items = parse_playlist_items("1-3,2,5-", 6)?
+    assert items == [1, 2, 3, 5, 6]
+    assert (try parse_playlist_items("0", 5)).is_err()
+    assert (try parse_playlist_items("4-2", 5)).is_err()
+    let batch = parse_batch_entries("\n# comment\ndQw4w9WgXcQ\nhttps://youtu.be/abc#t=10\n")
+    assert batch.len() == 2
+    assert batch[1] == "https://youtu.be/abc#t=10"
+    assert parse_rate_limit("500K")? == 512_000
+    assert parse_rate_limit("2M")? == 2 * 1024 * 1024
+    assert (try parse_rate_limit("0")).is_err()
+}
+
+test "cli arg parser normalizes dash-leading IDs and flags" {
+    let args = parse_args(["--json", "info", "-H0R6mmfA80"])?
+    assert args.json
+    assert args.subcommand == "info"
+    assert args.positionals[0] == "https://www.youtube.com/watch?v=-H0R6mmfA80"
+}

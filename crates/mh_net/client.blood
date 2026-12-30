@@ -1,0 +1,186 @@
+/// HTTP client policy, retry/Retry-After cap, cookie isolation, and HostServices adapter.
+namespace mh_net
+
+pub const MAX_CONNECT_RETRIES: u64 = 1
+pub const MAX_RETRY_AFTER_SECS: u64 = 30
+pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024
+pub const MAX_REDIRECT_HOPS: u64 = 10
+pub const DEFAULT_USER_AGENT: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+/// Configuration for `NetClient`.
+pub struct NetConfig {
+    pub timeout_secs: u64 = 30
+    pub read_timeout_secs: u64 = 30
+    pub connect_timeout_secs: u64 = 10
+    pub max_retries: u64 = 3
+    pub base_backoff_ms: u64 = 400
+    pub user_agent: str = DEFAULT_USER_AGENT
+    pub cookies: CookieJar = CookieJar.empty()
+    pub proxy: Option<str> = .None
+    pub max_response_bytes: u64 = DEFAULT_MAX_RESPONSE_BYTES
+    pub block_private_ips: bool = true
+}
+
+pub fn NetConfig.default() -> NetConfig {
+    NetConfig {}
+}
+
+/// Returns true for transient HTTP status codes eligible for retry.
+pub fn is_retryable_status(status: u16) -> bool {
+    status == 429 || status == 500 || status == 502 || status == 503 || status == 504
+}
+
+/// Parses numeric `Retry-After` header capped at `MAX_RETRY_AFTER_SECS` (30s).
+pub fn parse_capped_retry_after(val: Option<str>) -> Option<u64> {
+    let .Some(raw) = val else { return .None }
+    let secs = std.num.parse_u64(raw.trim()) catch { _ => return .None }
+    if secs > MAX_RETRY_AFTER_SECS { .Some(MAX_RETRY_AFTER_SECS) } else { .Some(secs) }
+}
+
+/// Deterministic exponential backoff with small attempt-based jitter (matching mediahub-rs).
+pub fn backoff_delay_ms(base_ms: u64, attempt: u64) -> u64 {
+    let shift: u64 = if attempt > 6 { 6 } else { attempt }
+    let factor: u64 = 1 << shift
+    let jitter_ms: u64 = (attempt.wrapping_mul(73)) % 150
+    base_ms.saturating_mul(factor).saturating_add(jitter_ms)
+}
+
+/// Executes an `mh_types.HttpRequest` through Blood's `http.Client` service with SSRF validation,
+/// per-request cookie isolation, redirect guards, bounded body cap, and idempotent retries.
+pub fn execute_http(
+    cfg: NetConfig
+    req: mh_types.HttpRequest
+) -> mh_types.HttpResponse needs { http.Client, std.sys.Clock } fails { mh_types.PluginError } {
+    let parsed = validate_request_url(req.url, cfg.block_private_ips, req.allow_loopback)?
+    if cfg.proxy is .Some(proxy_url) {
+        if !proxy_url.trim().is_empty() {
+            fail mh_types.PluginError.Network {
+                message: "HTTP/HTTPS proxy '$proxy_url' is not yet supported by Blood's http.Client; refusing to bypass proxy"
+                status: .None
+                retryable: false
+            }
+        }
+    }
+    let max_bytes = if cfg.max_response_bytes < 1024 { 1024 } else { cfg.max_response_bytes }
+    let timeout_ms = (req.timeout_secs ?? cfg.timeout_secs).saturating_mul(1000)
+    let can_retry = req.idempotent || (req.method is .Get | .Head)
+    let now_secs = std.sys.Clock.now() / 1_000_000_000
+
+    let cur_url = req.url.clone()
+    let cur_method = req.method
+    let cur_body = req.body.clone()
+    let cur_send_cookies = req.send_cookies
+    let redirects: u64 = 0
+    let attempt: u64 = 0
+
+    loop {
+        let h_req = match cur_method {
+            .Get => http.ClientRequest.get(cur_url)
+            .Head => http.ClientRequest.head(cur_url)
+            .Post => http.ClientRequest.post(cur_url).with_bytes_body(cur_body.clone() ?? [])
+        }
+        h_req = h_req
+            .with_timeout(http.ClientTimeout {
+                connect_ms: cfg.connect_timeout_secs.saturating_mul(1000)
+                headers_ms: cfg.read_timeout_secs.saturating_mul(1000)
+                idle_ms: cfg.read_timeout_secs.saturating_mul(1000)
+                total_ms: timeout_ms
+            })
+            .with_max_response_bytes(max_bytes)
+
+        let has_ua = false
+        let has_cookie = false
+        for h in req.headers {
+            let lk = std.text.ascii_lower_str(h.name)
+            // Never leak caller-supplied Cookie header on cookieless native profiles
+            if !cur_send_cookies && lk == "cookie" { continue }
+            if lk == "user-agent" { has_ua = true }
+            if lk == "cookie" { has_cookie = true }
+            h_req = try { h_req.with_header(lk, h.value)? } catch { _ =>
+                fail mh_types.PluginError.InvalidUrl { message: "invalid HTTP header '$lk'" }
+            }
+        }
+        if !has_ua {
+            h_req = try { h_req.with_header("user-agent", cfg.user_agent)? } catch { _ =>
+                fail mh_types.PluginError.InvalidUrl { message: "invalid user-agent header" }
+            }
+        }
+        if cur_send_cookies && !has_cookie {
+            if cfg.cookies.header_for_url_at(cur_url, now_secs) is .Some(ck) {
+                h_req = try { h_req.with_header("cookie", ck)? } catch { _ =>
+                    fail mh_types.PluginError.InvalidUrl { message: "invalid cookie header" }
+                }
+            }
+        }
+
+        let res = try http.Client.execute(h_req)
+        match res {
+            .Ok(resp) => {
+                let status = resp.status
+                // Handle HTTP redirects safely (blocking HTTPS->HTTP downgrade & cross-zone SSRF)
+                if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
+                    if redirects >= MAX_REDIRECT_HOPS {
+                        fail mh_types.PluginError.Network { message: "too many redirects", status: .Some(status), retryable: false }
+                    }
+                    let .Some(loc) = resp.headers.get("location") else {
+                        fail mh_types.PluginError.Network { message: "redirect missing Location header", status: .Some(status), retryable: false }
+                    }
+                    let cur_parsed = mh_core.parse_url(cur_url)?
+                    let next_url = mh_core.resolve_relative_url(cur_parsed, loc)?
+                    validate_redirect_hop(cur_url, next_url, cfg.block_private_ips)?
+                    let next_parsed = mh_core.parse_url(next_url)?
+                    if next_parsed.host != cur_parsed.host || next_parsed.scheme != cur_parsed.scheme {
+                        cur_send_cookies = false
+                    }
+                    if status == 303 || ((status == 301 || status == 302) && cur_method is .Post) {
+                        cur_method = .Get
+                        cur_body = .None
+                    }
+                    cur_url = next_url
+                    redirects += 1
+                    continue
+                }
+                let retry_after = parse_capped_retry_after(resp.headers.get("retry-after"))
+                if can_retry && is_retryable_status(status) && attempt < cfg.max_retries {
+                    let delay_ms = if retry_after is .Some(s) { s.saturating_mul(1000) } else { backoff_delay_ms(cfg.base_backoff_ms, attempt) }
+                    std.sys.Clock.sleep(std.time.Duration { ns: delay_ms.to_i64() * 1_000_000 })
+                    attempt += 1
+                    continue
+                }
+                if status == 429 {
+                    fail mh_types.PluginError.RateLimited { retry_after_secs: retry_after }
+                }
+                let headers_out: Vec<mh_types.HeaderEntry> = []
+                for hdr in resp.headers.entries() {
+                    headers_out.push(mh_types.HeaderEntry {
+                        name: std.text.ascii_lower_str(hdr.name)
+                        value: std.text.from_utf8_lossy(hdr.value)
+                    })
+                }
+                let _ = parsed
+                return mh_types.HttpResponse {
+                    status
+                    headers: headers_out
+                    body: resp.body
+                    final_url: cur_url
+                }
+            }
+            .Err(err) => {
+                let msg = "$err"
+                let retryable = can_retry
+                let limit = if msg.contains("connect") && cfg.max_retries > MAX_CONNECT_RETRIES {
+                    MAX_CONNECT_RETRIES
+                } else {
+                    cfg.max_retries
+                }
+                if retryable && attempt < limit {
+                    let delay_ms = if msg.contains("connect") { 200 } else { backoff_delay_ms(cfg.base_backoff_ms, attempt) }
+                    std.sys.Clock.sleep(std.time.Duration { ns: delay_ms.to_i64() * 1_000_000 })
+                    attempt += 1
+                    continue
+                }
+                fail mh_types.PluginError.Network { message: msg, status: .None, retryable }
+            }
+        }
+    }
+}

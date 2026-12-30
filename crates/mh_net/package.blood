@@ -1,0 +1,13 @@
+/// Networking layer for MediaHub: `pkg/http` client wrapper with SSRF/redirect
+/// validation, cookie-scoped isolation, Netscape cookies.txt parser, Retry-After cap,
+/// offline fast-fail, and URL redaction.
+Package {
+    name: "mh_net"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "mh_types", caps: [] }
+        Dep { name: "mh_core", caps: [] }
+        Dep { name: "mh_cache", caps: [.Clock, .Fs] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

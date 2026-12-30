@@ -1,0 +1,150 @@
+/// SSRF protection, IP classification, scheme/redirect/loopback validation, and URL redaction.
+namespace mh_net
+
+/// Parses a dotted-quad IPv4 literal into `[u8; 4]`.
+pub fn parse_ipv4(host: str) -> Option<[u8; 4]> {
+    let parts = host.split(".")
+    if parts.len() != 4 { return .None }
+    let out: [u8; 4] = [0; 4]
+    for i in 0..4 {
+        let p = parts[i]
+        if p.is_empty() || p.len() > 3 { return .None }
+        for j in 0..p.len() {
+            let b = p.byte(j)
+            if b < '0' || b > '9' { return .None }
+        }
+        let n = std.num.parse_u64(p) catch { _ => return .None }
+        if n > 255 { return .None }
+        out[i] = n.to_u8()
+    }
+    .Some(out)
+}
+
+/// Returns true if an IPv4 address is link-local (`169.254/16`), unspecified (`0/8`), or broadcast.
+pub fn is_always_blocked_v4(o: [u8; 4]) -> bool {
+    o[0] == 0
+        || (o[0] == 169 && o[1] == 254)
+        || (o[0] == 255 && o[1] == 255 && o[2] == 255 && o[3] == 255)
+}
+
+/// Returns true if an IPv4 address is private, loopback, link-local, CGNAT, multicast, benchmark, or reserved.
+pub fn is_non_public_v4(o: [u8; 4]) -> bool {
+    is_always_blocked_v4(o)
+        || o[0] == 127
+        || o[0] == 10
+        || (o[0] == 172 && o[1] >= 16 && o[1] <= 31)
+        || (o[0] == 192 && o[1] == 168)
+        || (o[0] == 100 && (o[1] & 0xc0) == 0x40)
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        || o[0] >= 224
+}
+
+/// Strips `[` and `]` around an IPv6 literal if present.
+priv fn strip_brackets(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") && host.len() >= 2 {
+        let inner: view str = host[1..(host.len() - 1)]
+        inner.to_owned()
+    } else {
+        host.clone()
+    }
+}
+
+/// Returns true if `host` is a literal loopback host (`localhost`, `127.x.x.x`, `[::1]`).
+pub fn is_literal_loopback_host(host: str) -> bool {
+    let norm = mh_core.normalize_domain(strip_brackets(host))
+    if norm == "localhost" || norm == "::1" || norm == "0:0:0:0:0:0:0:1" {
+        return true
+    }
+    if norm.starts_with("::ffff:") {
+        let v4_part: view str = norm[7..]
+        if parse_ipv4(v4_part.to_owned()) is .Some(o) {
+            return o[0] == 127
+        }
+    }
+    if parse_ipv4(norm) is .Some(o) {
+        return o[0] == 127
+    }
+    false
+}
+
+/// Checks cloud metadata / link-local / unspecified hosts (always blocked regardless of config).
+pub fn is_always_blocked_host(host: str) -> bool {
+    let norm = mh_core.normalize_domain(strip_brackets(host))
+    if norm == "metadata.google.internal" || norm == "metadata" || norm == "::" {
+        return true
+    }
+    if norm.starts_with("fe8") || norm.starts_with("fe9") || norm.starts_with("fea") || norm.starts_with("feb") {
+        if norm.contains(":") { return true }
+    }
+    if norm.starts_with("::ffff:") {
+        let v4_part: view str = norm[7..]
+        if parse_ipv4(v4_part.to_owned()) is .Some(o) {
+            return is_always_blocked_v4(o)
+        }
+    }
+    if parse_ipv4(norm) is .Some(o) {
+        return is_always_blocked_v4(o)
+    }
+    false
+}
+
+/// Checks private, loopback, link-local, unique-local, multicast, or metadata hosts.
+pub fn is_private_or_loopback_host(host: str) -> bool {
+    if is_always_blocked_host(host) || is_literal_loopback_host(host) {
+        return true
+    }
+    let norm = mh_core.normalize_domain(strip_brackets(host))
+    if norm.ends_with(".localhost") { return true }
+    if norm.contains(":") {
+        if norm.starts_with("fc") || norm.starts_with("fd") || norm.starts_with("ff")
+            || norm.starts_with("fec") || norm.starts_with("fed") || norm.starts_with("fee") || norm.starts_with("fef")
+            || norm.starts_with("64:ff9b:") || norm.starts_with("2002:") || norm.starts_with("2001:0:")
+        {
+            return true
+        }
+        if norm.starts_with("::ffff:") {
+            let v4_part: view str = norm[7..]
+            if parse_ipv4(v4_part.to_owned()) is .Some(o) {
+                return is_non_public_v4(o)
+            }
+        }
+    }
+    if parse_ipv4(norm) is .Some(o) {
+        return is_non_public_v4(o)
+    }
+    false
+}
+
+/// Validates URL scheme and SSRF policy (never allows `file://`, metadata IPs, or blocked private IPs).
+pub fn validate_request_url(raw_url: str, block_private_ips: bool, allow_loopback: bool) -> mh_core.ParsedUrl fails { mh_types.PluginError } {
+    let parsed = mh_core.parse_url(raw_url)?
+    mh_core.ensure_http_scheme(parsed, raw_url)?
+    if is_always_blocked_host(parsed.host) {
+        fail mh_types.PluginError.InvalidUrl {
+            message: "blocked link-local/metadata host in URL: ${mh_core.redact_url(raw_url)}"
+        }
+    }
+    let exempt = allow_loopback && is_literal_loopback_host(parsed.host)
+    if block_private_ips && !exempt && is_private_or_loopback_host(parsed.host) {
+        fail mh_types.PluginError.InvalidUrl {
+            message: "blocked private/loopback host in URL: ${mh_core.redact_url(raw_url)}"
+        }
+    }
+    parsed
+}
+
+/// Validates an HTTP redirect hop against HTTPS downgrade and cross-zone SSRF.
+pub fn validate_redirect_hop(prev_url: str, next_url: str, block_private_ips: bool) fails { mh_types.PluginError } {
+    let prev = mh_core.parse_url(prev_url)?
+    let next = validate_request_url(next_url, block_private_ips, false)?
+    if prev.scheme == "https" && next.scheme == "http" {
+        fail mh_types.PluginError.InvalidUrl {
+            message: "blocked insecure HTTPS-to-HTTP redirect from ${mh_core.redact_url(prev_url)} to ${mh_core.redact_url(next_url)}"
+        }
+    }
+    if !is_private_or_loopback_host(prev.host) && is_private_or_loopback_host(next.host) {
+        fail mh_types.PluginError.InvalidUrl {
+            message: "blocked cross-zone redirect from ${mh_core.redact_url(prev_url)} to private/loopback host ${mh_core.redact_url(next_url)}"
+        }
+    }
+}

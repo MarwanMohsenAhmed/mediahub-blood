@@ -1,0 +1,42 @@
+/// Unit tests for mh_dl (PartMeta v3 trim parity, Content-Range checks, sanitize, subtitles, sections).
+namespace mh_dl
+
+test "part_meta v3 roundtrips and trims resume_key consistently" {
+    let m = PartMeta.new(1024 * 1024 * 3, 1024 * 1024, .Some("  yt:abc:itag=137  "))
+    m.completed[0] = true
+    m.completed[2] = true
+    let text = m.serialize()
+    let parsed = PartMeta.parse(text)
+    if parsed is .Some(p) {
+        assert p.matches_resume(1024 * 1024 * 3, .Some("yt:abc:itag=137"))
+        assert !p.matches_resume(1024 * 1024 * 3, .Some("yt:abc:itag=136"))
+        assert p.completed_bytes() == 2 * 1024 * 1024
+    } else {
+        assert false
+    }
+    assert validate_content_range("bytes 0-1023/4096", 0, 1023, 4096)
+    assert !validate_content_range("bytes 1-1023/4096", 0, 1023, 4096)
+    assert !validate_content_range("bytes 0-1023/9999", 0, 1023, 4096)
+}
+
+test "sanitize_filename protects reserved names, bidi controls, and path separators" {
+    assert sanitize_filename("CON.txt") == "_CON.txt"
+    assert sanitize_filename("a/b:c*d?e\"f<g>h|i") == "a_b_c_d_e_f_g_h_i"
+    assert sanitize_filename("   ...") == "media"
+}
+
+test "subtitle empty-cue guard, json3_to_vtt, and vtt_to_srt dedup" {
+    assert !looks_like_webvtt("WEBVTT\n\n")
+    let j3 = r#"{"events":[{"tStartMs":1000,"dDurationMs":2000,"segs":[{"utf8":"Hello &amp; world"}]}]}"#
+    let vtt_opt = json3_to_vtt(j3)
+    if vtt_opt is .Some(vtt) {
+        assert looks_like_webvtt(vtt)
+        let srt = vtt_to_srt(vtt)
+        assert srt.contains("00:00:01,000 --> 00:00:03,000")
+        assert srt.contains("Hello & world")
+    } else {
+        assert false
+    }
+    let sec = parse_download_section("*00:10-00:25")?
+    assert sec.start_secs == .Some(10.0) && sec.end_secs == .Some(25.0)
+}

@@ -1,0 +1,46 @@
+/// Plugin capability declarations and launcher application manifests.
+namespace mh_types
+
+/// Feature flags advertised by a site plugin.
+@derive(std.Json, Copy, Eq, Show, Default)
+pub struct Capabilities {
+    pub extract_item: bool = false
+    pub search: bool = false
+    pub browse_channel: bool = false
+    pub browse_playlist: bool = false
+    pub live_streams: bool = false
+    pub requires_cookies: bool = false
+}
+
+/// Static metadata describing a registered site plugin.
+@derive(std.Json, Eq, Show)
+pub struct PluginManifest {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub description: str
+    pub domains: Vec<str> = []
+    pub capabilities: Capabilities = Capabilities {}
+}
+
+/// Classification for entries managed by `mh_launcher`.
+@derive(std.Json, Copy, Eq, Show)
+pub enum AppKind {
+    SiteApp
+    Plugin
+    Tool
+}
+
+/// On-disk TOML manifest (`mediahub-app.toml`) discovered by `mh_launcher`.
+@derive(std.Json, Eq, Show)
+pub struct LauncherAppManifest {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub kind: AppKind
+    pub executable: str
+    pub args: Vec<str> = []
+    pub working_dir: Option<str> = .None
+    pub domains: Vec<str> = []
+    pub description: str = ""
+}

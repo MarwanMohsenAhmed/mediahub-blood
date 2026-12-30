@@ -1,0 +1,927 @@
+/// MediaHub Blood CLI (`mhb`) — complete parity with `mh` (mediahub-rs).
+namespace mh_cli
+
+const VERSION: str = "0.2.0-blood"
+
+pub struct CliArgs {
+    pub json: bool = false
+    pub verbose: bool = false
+    pub cookies: Option<str> = .None
+    pub proxy: Option<str> = .None
+    pub socket_timeout: u64 = 30
+    pub retries: u64 = 3
+    pub cache_dir: Option<str> = .None
+    pub client_matrix: Option<str> = .None
+    pub po_token: Option<str> = .None
+    pub po_token_url: Option<str> = .None
+    pub hl: str = "en"
+    pub gl: Option<str> = .None
+    pub subcommand: str = ""
+    pub positionals: Vec<str> = []
+    // Search/Browse/Download flags
+    pub limit: Option<u64> = .None
+    pub continuation: Option<str> = .None
+    pub sort: Option<str> = .None
+    pub upload_date: Option<str> = .None
+    pub duration: Option<str> = .None
+    pub kind: Option<str> = .None
+    pub features: Vec<str> = []
+    // Download flags
+    pub batch_file: Option<str> = .None
+    pub format_spec: Option<str> = .None
+    pub format_sort: Option<str> = .None
+    pub audio_lang: Option<str> = .None
+    pub playlist_items: Option<str> = .None
+    pub ignore_errors: bool = false
+    pub download_archive: Option<str> = .None
+    pub merge_format: str = "auto"
+    pub audio_codec: str = "copy"
+    pub download_sections: Option<str> = .None
+    pub weak_pc: bool = false
+    pub concurrency: u64 = 4
+    pub ffmpeg_bin: str = "ffmpeg"
+    pub no_resume: bool = false
+    pub limit_rate: Option<str> = .None
+    pub sleep_interval_ms: u64 = 0
+    pub live_duration: Option<u64> = .None
+    pub write_subs: bool = false
+    pub write_auto_subs: bool = false
+    pub sub_langs: str = "en"
+    pub sub_format: str = "vtt"
+    pub sleep_subtitles_ms: u64 = mh_dl.DEFAULT_SUBTITLE_SLEEP_MS
+    pub embed_subs: bool = false
+    pub embed_chapters: bool = false
+    pub output: str = "."
+    pub print_template: Option<str> = .None
+    pub simulate: bool = false
+    pub skip_download: bool = false
+    pub write_info_json: bool = false
+    pub write_thumbnail: bool = false
+    pub write_description: bool = false
+    pub restrict_filenames: bool = false
+    pub windows_filenames: bool = false
+    pub trim_filenames: Option<u64> = .None
+    pub show_version: bool = false
+    pub show_help: bool = false
+}
+
+/// Normalizes dash-leading 11-char YouTube IDs (e.g. `-H0R6mmfA80`) before flag parsing.
+priv fn maybe_normalize_dash_id(tok: str) -> str {
+    if tok.starts_with("-") && !tok.starts_with("--") && mh_core.is_bare_youtube_video_id(tok) {
+        "https://www.youtube.com/watch?v=$tok"
+    } else {
+        tok.clone()
+    }
+}
+
+priv fn take_next(raw: [str], i: u64, flag: str) -> (str, u64) fails { mh_types.PluginError } {
+    if i + 1 >= raw.len() {
+        fail mh_types.PluginError.InvalidUrl { message: "flag '$flag' requires a value" }
+    }
+    (raw[i + 1].clone(), i + 1)
+}
+
+priv fn take_flag_val(raw: [str], i: u64, key: str, eq_val: Option<str>) -> (str, u64) fails { mh_types.PluginError } {
+    if eq_val is .Some(v) { return (v.clone(), i) }
+    take_next(raw, i, key)?
+}
+
+pub fn parse_args(raw: [str]) -> CliArgs fails { mh_types.PluginError } {
+    let args = CliArgs {}
+    let after_dd = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let tok = raw[i]
+        if !after_dd && tok == "--" {
+            after_dd = true
+            i += 1
+            continue
+        }
+        if !after_dd {
+            // Handle --flag=value splitting
+            let key = tok.clone()
+            let eq_val: Option<str> = .None
+            if tok.starts_with("--") {
+                let eq = tok.find("=") catch { std.NotFound => std.u64.MAX }
+                if eq != std.u64.MAX {
+                    let kv: view str = tok[..eq]
+                    let vv: view str = tok[(eq + 1)..]
+                    key = kv.to_owned()
+                    eq_val = .Some(vv.to_owned())
+                }
+            }
+            match key {
+                "-V" | "--version" => { args.show_version = true; i += 1; continue }
+                "-h" | "--help" => { args.show_help = true; i += 1; continue }
+                "--json" => { args.json = true; i += 1; continue }
+                "-v" | "--verbose" => { args.verbose = true; i += 1; continue }
+                "--cookies" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.cookies = .Some(v); i = ni + 1; continue }
+                "--proxy" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.proxy = .Some(v); i = ni + 1; continue }
+                "--socket-timeout" => {
+                    let (v, ni) = take_flag_val(raw, i, key, eq_val)?
+                    args.socket_timeout = std.num.parse_u64(v) catch { _ => fail mh_types.PluginError.InvalidUrl { message: "invalid --socket-timeout '$v'" } }
+                    i = ni + 1; continue
+                }
+                "--retries" => {
+                    let (v, ni) = take_flag_val(raw, i, key, eq_val)?
+                    args.retries = std.num.parse_u64(v) catch { _ => fail mh_types.PluginError.InvalidUrl { message: "invalid --retries '$v'" } }
+                    i = ni + 1; continue
+                }
+                "--cache-dir" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.cache_dir = .Some(v); i = ni + 1; continue }
+                "--client-matrix" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.client_matrix = .Some(v); i = ni + 1; continue }
+                "--po-token" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.po_token = .Some(v); i = ni + 1; continue }
+                "--po-token-url" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.po_token_url = .Some(v); i = ni + 1; continue }
+                "--hl" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.hl = v; i = ni + 1; continue }
+                "--gl" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.gl = .Some(v); i = ni + 1; continue }
+                "--limit" => {
+                    let (v, ni) = take_flag_val(raw, i, key, eq_val)?
+                    args.limit = .Some(std.num.parse_u64(v) catch { _ => fail mh_types.PluginError.InvalidUrl { message: "invalid --limit '$v'" } })
+                    i = ni + 1; continue
+                }
+                "--continuation" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.continuation = .Some(v); i = ni + 1; continue }
+                "--sort" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.sort = .Some(v); i = ni + 1; continue }
+                "--upload-date" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.upload_date = .Some(v); i = ni + 1; continue }
+                "--duration" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.duration = .Some(v); i = ni + 1; continue }
+                "--type" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.kind = .Some(v); i = ni + 1; continue }
+                "--features" => {
+                    let (fv, ni) = take_flag_val(raw, i, key, eq_val)?
+                    for part in fv.split(",") {
+                        let pt = part.trim()
+                        if !pt.is_empty() { args.features.push(pt) }
+                    }
+                    i = ni + 1; continue
+                }
+                "-a" | "--batch-file" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.batch_file = .Some(v); i = ni + 1; continue }
+                "-f" | "--format" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.format_spec = .Some(v); i = ni + 1; continue }
+                "-S" | "--format-sort" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.format_sort = .Some(v); i = ni + 1; continue }
+                "--audio-lang" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.audio_lang = .Some(v); i = ni + 1; continue }
+                "--playlist-items" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.playlist_items = .Some(v); i = ni + 1; continue }
+                "-i" | "--ignore-errors" => { args.ignore_errors = true; i += 1; continue }
+                "--download-archive" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.download_archive = .Some(v); i = ni + 1; continue }
+                "--merge-format" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.merge_format = v; i = ni + 1; continue }
+                "--audio-codec" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.audio_codec = v; i = ni + 1; continue }
+                "--download-sections" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.download_sections = .Some(v); i = ni + 1; continue }
+                "--weak-pc" => { args.weak_pc = true; i += 1; continue }
+                "-j" | "--concurrency" => {
+                    let (v, ni) = take_flag_val(raw, i, key, eq_val)?
+                    args.concurrency = std.num.parse_u64(v) catch { _ => fail mh_types.PluginError.InvalidUrl { message: "invalid --concurrency '$v'" } }
+                    i = ni + 1; continue
+                }
+                "--ffmpeg" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.ffmpeg_bin = v; i = ni + 1; continue }
+                "--no-resume" => { args.no_resume = true; i += 1; continue }
+                "--limit-rate" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.limit_rate = .Some(v); i = ni + 1; continue }
+                "--sleep-interval" => {
+                    let (v, ni) = take_flag_val(raw, i, key, eq_val)?
+                    let secs = std.num.parse_f64(v) catch { _ => fail mh_types.PluginError.InvalidUrl { message: "invalid --sleep-interval '$v'" } }
+                    args.sleep_interval_ms = if secs > 0.0 { (secs * 1000.0).round().to_u64() } else { 0 }
+                    i = ni + 1; continue
+                }
+                "--live-duration" => {
+                    let (v, ni) = take_flag_val(raw, i, key, eq_val)?
+                    args.live_duration = .Some(std.num.parse_u64(v) catch { _ => fail mh_types.PluginError.InvalidUrl { message: "invalid --live-duration '$v'" } })
+                    i = ni + 1; continue
+                }
+                "--write-subs" => { args.write_subs = true; i += 1; continue }
+                "--write-auto-subs" => { args.write_auto_subs = true; i += 1; continue }
+                "--sub-langs" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.sub_langs = v; i = ni + 1; continue }
+                "--sub-format" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.sub_format = v; i = ni + 1; continue }
+                "--sleep-subtitles" => {
+                    let (v, ni) = take_flag_val(raw, i, key, eq_val)?
+                    args.sleep_subtitles_ms = std.num.parse_u64(v) catch { _ => fail mh_types.PluginError.InvalidUrl { message: "invalid --sleep-subtitles '$v'" } }
+                    i = ni + 1; continue
+                }
+                "--embed-subs" => { args.embed_subs = true; i += 1; continue }
+                "--embed-chapters" => { args.embed_chapters = true; i += 1; continue }
+                "-o" | "--output" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.output = v; i = ni + 1; continue }
+                "--print" => { let (v, ni) = take_flag_val(raw, i, key, eq_val)?; args.print_template = .Some(v); i = ni + 1; continue }
+                "--simulate" => { args.simulate = true; i += 1; continue }
+                "--skip-download" => { args.skip_download = true; i += 1; continue }
+                "--write-info-json" => { args.write_info_json = true; i += 1; continue }
+                "--write-thumbnail" => { args.write_thumbnail = true; i += 1; continue }
+                "--write-description" => { args.write_description = true; i += 1; continue }
+                "--restrict-filenames" => { args.restrict_filenames = true; i += 1; continue }
+                "--windows-filenames" => { args.windows_filenames = true; i += 1; continue }
+                "--trim-filenames" => {
+                    let (v, ni) = take_flag_val(raw, i, key, eq_val)?
+                    args.trim_filenames = .Some(std.num.parse_u64(v) catch { _ => fail mh_types.PluginError.InvalidUrl { message: "invalid --trim-filenames '$v'" } })
+                    i = ni + 1; continue
+                }
+                _ => {
+                    // Check for dash-leading 11-char YouTube ID after info/formats/download
+                    if (args.subcommand == "info" || args.subcommand == "formats" || args.subcommand == "download")
+                        && args.positionals.is_empty()
+                        && tok.starts_with("-") && !tok.starts_with("--")
+                        && mh_core.is_bare_youtube_video_id(tok)
+                    {
+                        args.positionals.push(maybe_normalize_dash_id(tok))
+                        i += 1
+                        continue
+                    }
+                    if tok.starts_with("-") && tok != "-" {
+                        fail mh_types.PluginError.InvalidUrl { message: "unknown flag '$tok'" }
+                    }
+                }
+            }
+        }
+        if args.subcommand.is_empty() {
+            args.subcommand = tok.clone()
+        } else {
+            args.positionals.push(maybe_normalize_dash_id(tok))
+        }
+        i += 1
+    }
+    args
+}
+
+priv fn default_cache_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(lad) {
+        if !lad.is_empty() { return std.path.join(lad, "mediahub-blood/cache") }
+    }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        if !xdg.is_empty() { return std.path.join(xdg, "mediahub-blood") }
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if !h.is_empty() { return std.path.join(h, ".cache/mediahub-blood") }
+    }
+    ".mediahub-blood-cache"
+}
+
+/// Real `HostServices` layer backed by `mh_net.execute_http` + `mh_cache.DiskCache`.
+layer LiveHost(net_cfg: mh_net.NetConfig, cache_dir: str): mh_types.HostServices
+    needs { http.Client, std.sys.Fs, std.sys.Clock }
+{
+    fn http(req: mh_types.HttpRequest) -> mh_types.HttpResponse fails { mh_types.PluginError } {
+        mh_net.execute_http(net_cfg, req)?
+    }
+    fn cache_get(key: str) -> Option<Vec<u8>> fails { mh_types.PluginError } {
+        let c = mh_cache.DiskCache.new(cache_dir)?
+        c.get(key)?
+    }
+    fn cache_set(key: str, value: [u8], ttl_secs: u64) fails { mh_types.PluginError } {
+        let c = mh_cache.DiskCache.new(cache_dir)?
+        c.set(key, value, ttl_secs)?
+    }
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    let text = """
+mhb (mediahub-blood $VERSION) — MediaHub rebuilt in Blood (anomalyco/blood)
+
+USAGE:
+  mhb [GLOBAL OPTIONS] <COMMAND> [ARGS]
+
+COMMANDS:
+  plugins list            List installed plugins (zero network, offline fast path)
+  info <url|id>           Extract item metadata, subtitles, chapters, and formats
+  formats <url|id>        List all available stream formats with provenance
+  search <query>          Search YouTube with filters, sort, and pagination
+  browse <url|id>         Browse a channel or playlist
+  download [url] [preset] Download, resume, mux (native MP4/WebM + ffmpeg), subs, chapters
+
+GLOBAL OPTIONS:
+  --json                  Emit machine-readable JSON on stdout (logs/errors on stderr)
+  --cookies <FILE>        Load Netscape cookies.txt
+  --proxy <URL>           HTTP/HTTPS proxy URL
+  --socket-timeout <SECS> Per-request timeout (default: 30)
+  --retries <N>           Retry attempts on transient errors (default: 3)
+  --cache-dir <DIR>       Override disk cache directory
+  --client-matrix <FILE>  Load custom InnerTube client matrix JSON
+  --po-token <TOKEN>      Static PO token
+  --po-token-url <URL>    bgutil-compatible PO-token HTTP endpoint
+  --hl <LANG> --gl <CC>   InnerTube locale (e.g. --hl ar --gl EG)
+  -V, --version           Print version
+  -h, --help              Print this help
+"""
+    std.sys.Stdio.write_out("$text\n") ?? ()
+}
+
+priv fn select_stream(
+    mut result: mh_types.ExtractResult
+    preset_str: str
+    args: CliArgs
+    po_cfg: mh_plugin_youtube.PoTokenConfig
+    locale: mh_plugin_youtube.LocaleConfig
+    matrix: mh_plugin_youtube.ClientMatrix
+) -> mh_core.SelectedStream needs { mh_types.HostServices, std.sys.Clock, std.sys.Env } fails { mh_types.PluginError } {
+    let audio_pref = mh_core.AudioCodecPref.parse(args.audio_codec)?
+    let merge_pref = mh_dl.MergeFormat.parse(args.merge_format)?
+    if (merge_pref is .Mp4) && (audio_pref is .Auto) {
+        audio_pref = .Aac
+    }
+    let video_pref: mh_core.VideoCodecPref = if args.weak_pc { .AvoidAv1 } else { .Auto }
+
+    let use_expr = mh_core.is_selector_expression(preset_str) || args.format_sort.is_some()
+    if use_expr {
+        let expr = if mh_core.is_selector_expression(preset_str) {
+            preset_str.clone()
+        } else {
+            mh_core.preset_to_expression(preset_str)
+        }
+        let sort_spec = if args.format_sort is .Some(ss) { mh_core.parse_sort_spec(ss)? } else { [] }
+        let sel = mh_core.select_with_expression(expr, result.item.formats, sort_spec, result.item.duration_secs)?
+        return match sel {
+            .Single(f) => if f.is_audio_only() { mh_core.SelectedStream.AudioOnly { format: f } } else { mh_core.SelectedStream.Progressive { format: f } }
+            .Merge { video, audio } => mh_core.SelectedStream.VideoAndAudio { video, audio }
+            .Multiple(fs) => {
+                if fs.is_empty() { fail mh_types.PluginError.Unavailable { reason: "selector matched zero formats" } }
+                mh_core.SelectedStream.Progressive { format: fs[0].clone() }
+            }
+        }
+    }
+
+    let preset = mh_core.FormatPreset.parse(preset_str)?
+    let first_try = try mh_core.select_formats_with_prefs(result.item.formats, preset, args.audio_lang, audio_pref, video_pref)
+    match first_try {
+        .Ok(s) => s
+        .Err(err) => {
+            let should_probe = match preset {
+                .Progressive | .FormatId(_) | .FormatPair { .. } => true
+                _ => false
+            }
+            if should_probe && (err is .Unavailable { .. }) {
+                let added = mh_plugin_youtube.probe_secondary_formats(mut result, po_cfg, locale, matrix)
+                if added > 0 {
+                    return mh_core.select_formats_with_prefs(result.item.formats, preset, args.audio_lang, audio_pref, video_pref)?
+                }
+            }
+            fail err
+        }
+    }
+}
+
+priv fn download_stream_with_refresh(
+    norm: str
+    fmt: mh_types.MediaFormat
+    dest: str
+    net_cfg: mh_net.NetConfig
+    dl_opts: mh_dl.DownloadOptions
+    po_cfg: mh_plugin_youtube.PoTokenConfig
+    locale: mh_plugin_youtube.LocaleConfig
+    matrix: mh_plugin_youtube.ClientMatrix
+) -> u64 needs { mh_types.HostServices, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { mh_types.PluginError } {
+    let cur_fmt = fmt.clone()
+    let refreshes: u64 = 0
+    loop {
+        let eff_opts = mh_dl.DownloadOptions { resume: dl_opts.resume || refreshes > 0, ..dl_opts.clone() }
+        let attempt = if cur_fmt.is_hls {
+            try mh_dl.download_hls_format(net_cfg, cur_fmt, dest, eff_opts)
+        } else {
+            try mh_dl.download_direct_format(net_cfg, cur_fmt, dest, eff_opts)
+        }
+        match attempt {
+            .Ok(n) => break n
+            .Err(err) => {
+                let is_expired = match err {
+                    .Network { status: .Some(403), .. } | .Network { status: .Some(410), .. } => true
+                    _ => false
+                }
+                if is_expired && refreshes < 2 {
+                    refreshes += 1
+                    let fresh = mh_plugin_youtube.extract_video(norm, po_cfg, locale, matrix)?
+                    let found_new = false
+                    for ff in fresh.item.formats {
+                        if ff.format_id == cur_fmt.format_id {
+                            cur_fmt = ff.clone()
+                            found_new = true
+                            break
+                        }
+                    }
+                    if found_new { continue }
+                }
+                fail err
+            }
+        }
+    }
+}
+
+priv fn download_single_video(
+    url_raw: str
+    preset_str: str
+    args: CliArgs
+    net_cfg: mh_net.NetConfig
+    po_cfg: mh_plugin_youtube.PoTokenConfig
+    locale: mh_plugin_youtube.LocaleConfig
+    matrix: mh_plugin_youtube.ClientMatrix
+    playlist_index: Option<u64>
+    playlist_title: Option<str>
+) -> SingleDownloadOutcome needs { mh_types.HostServices, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { mh_types.PluginError } {
+    let norm = mh_core.normalize_input_url(url_raw)?
+    if !mh_plugin_youtube.can_handle_youtube(norm) {
+        let p = mh_core.parse_url(norm)?
+        fail mh_types.PluginError.UnsupportedDomain { domain: p.host }
+    }
+    let result = mh_plugin_youtube.extract_video(norm, po_cfg, locale, matrix)?
+
+    if args.download_archive is .Some(arch_path) {
+        let arch = load_download_archive(arch_path)
+        let key = archive_entry_key(result.item.plugin_id, result.item.id)
+        if arch.contains(key) {
+            return SingleDownloadOutcome {
+                id: result.item.id.clone()
+                title: result.item.title.clone()
+                status: "skipped"
+                warnings: result.warnings
+            }
+        }
+    }
+
+    let selected = select_stream(mut result, preset_str, args, po_cfg, locale, matrix)?
+    let audio_choice = mh_dl.AudioCodecChoice.parse(args.audio_codec)?
+    let merge_pref = mh_dl.MergeFormat.parse(args.merge_format)?
+    let section_opt: Option<mh_dl.TimeSection> = if args.download_sections is .Some(spec) {
+        .Some(mh_dl.parse_download_section(spec)?)
+    } else {
+        .None
+    }
+
+    let (primary_fmt, fmt_ids, out_ext, is_audio_only): (mh_types.MediaFormat, Vec<str>, str, bool) = match selected {
+        .Progressive(f) => {
+            let ext = match merge_pref {
+                .Auto => f.container.clone()
+                .Mp4 => "mp4"
+                .Mkv => "mkv"
+                .Webm => "webm"
+            }
+            (f.clone(), [f.format_id.clone()], ext, false)
+        }
+        .AudioOnly(f) => {
+            let ext = mh_dl.audio_output_extension(f.container, audio_choice)
+            (f.clone(), [f.format_id.clone()], ext, true)
+        }
+        .VideoAndAudio { video, audio } => {
+            let ext = mh_dl.choose_mux_extension(video.container, audio.container, merge_pref)
+            (video.clone(), [video.format_id.clone(), audio.format_id.clone()], ext, false)
+        }
+    }
+
+    let ctx = TemplateContext {
+        id: result.item.id.clone()
+        title: result.item.title.clone()
+        ext: out_ext.clone()
+        uploader: result.item.channel_name.clone()
+        channel_id: result.item.channel_id.clone()
+        upload_date: result.item.upload_date.clone()
+        duration: result.item.duration_secs
+        width: primary_fmt.width
+        height: primary_fmt.height
+        fps: primary_fmt.fps
+        format_id: .Some(std.text.join(fmt_ids, "+"))
+        webpage_url: .Some(result.item.url.clone())
+        extractor: result.item.plugin_id.clone()
+        extractor_key: "Youtube"
+        playlist_index
+        playlist_title: playlist_title.clone()
+    }
+    let fname_opts = FilenameOptions {
+        restrict_filenames: args.restrict_filenames
+        windows_filenames: args.windows_filenames
+        trim_filenames: args.trim_filenames
+    }
+
+    if args.print_template is .Some(pt) {
+        let rendered = render_template(pt, ctx, false, fname_opts)
+        if args.json {
+            std.sys.Stdio.eprintln(rendered)
+        } else {
+            std.sys.Stdio.write_out("$rendered\n") ?? ()
+        }
+    }
+
+    let (out_dir, stem): (str, str) = if args.output.contains("%(") {
+        resolve_output_template(args.output, ctx, fname_opts)?
+    } else {
+        let base = apply_name_options("${result.item.title} [${result.item.id}]", fname_opts)
+        (args.output.clone(), base)
+    }
+    let final_path = std.path.join(out_dir, "$stem.$out_ext")
+    let stem_path = std.path.join(out_dir, stem)
+
+    if args.simulate {
+        return SingleDownloadOutcome {
+            id: result.item.id.clone()
+            title: result.item.title.clone()
+            status: "simulated"
+            path: .Some(final_path)
+            format_ids: fmt_ids
+            warnings: result.warnings
+        }
+    }
+
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        std.sys.IoError { kind, path } => fail mh_types.classify_io_error("$path: $kind", .None)
+    }
+    if args.sleep_interval_ms > 0 {
+        std.sys.Clock.sleep(std.time.Duration { ns: args.sleep_interval_ms.to_i64() * 1_000_000 })
+    }
+
+    let rate_bps: Option<u64> = if args.limit_rate is .Some(lr) { .Some(parse_rate_limit(lr)?) } else { .None }
+    let conc = if args.weak_pc && args.concurrency > 2 { 2 } else if args.concurrency == 0 { 1 } else { args.concurrency }
+    let chunk_sz: u64 = if args.weak_pc { 512 * 1024 } else { 1024 * 1024 }
+    let dl_opts = mh_dl.DownloadOptions {
+        concurrency: conc
+        chunk_size_bytes: chunk_sz
+        ffmpeg_bin: args.ffmpeg_bin.clone()
+        resume: !args.no_resume
+        subtitle_sleep_ms: args.sleep_subtitles_ms
+        rate_limit_bps: rate_bps
+        live_max_duration_secs: args.live_duration
+    }
+
+    // Download subtitles
+    let eff_sub_fmt = if args.embed_subs && std.text.eq_ignore_ascii_case(args.sub_format, "vtt") {
+        "srt"
+    } else {
+        args.sub_format.clone()
+    }
+    let want_manual_subs = args.write_subs || args.embed_subs
+    let saved_subs: Vec<str> = []
+    let embed_subs_list: Vec<mh_dl.EmbedSubtitle> = []
+    if want_manual_subs || args.write_auto_subs {
+        let sres = mh_dl.download_subtitles(
+            net_cfg,
+            result.item.subtitles,
+            stem_path,
+            args.sub_langs,
+            eff_sub_fmt,
+            want_manual_subs,
+            args.write_auto_subs,
+            args.sleep_subtitles_ms
+        )
+        for w in sres.warnings { result.warnings.push(w.clone()) }
+        for sp in sres.saved {
+            saved_subs.push(sp.clone())
+            if args.embed_subs {
+                embed_subs_list.push(mh_dl.EmbedSubtitle { path: sp.clone(), lang: args.sub_langs.clone(), title: .None })
+            }
+        }
+    }
+
+    let extras = mh_dl.MuxExtras {
+        chapters: if args.embed_chapters { result.item.chapters.clone() } else { [] }
+        subtitles: embed_subs_list
+        merge_format: merge_pref
+        audio_codec: audio_choice
+        section: section_opt
+    }
+
+    // Download stream(s) with up to 2 URL refreshes on HTTP 403/410 (unless --skip-download)
+    let final_bytes: u64 = 0
+    if !args.skip_download {
+        match selected {
+            .Progressive(f) | .AudioOnly(f) => {
+                if extras.is_empty() && (is_audio_only || (merge_pref is .Auto)) {
+                    final_bytes = download_stream_with_refresh(norm, f, final_path, net_cfg, dl_opts, po_cfg, locale, matrix)?
+                } else {
+                    let raw_tmp = "$stem_path.raw.${f.container}"
+                    let _ = download_stream_with_refresh(norm, f, raw_tmp, net_cfg, dl_opts, po_cfg, locale, matrix)?
+                    mh_dl.remux_single_with_extras(raw_tmp, final_path, out_ext, is_audio_only, extras, args.ffmpeg_bin)?
+                    std.sys.Fs.remove(raw_tmp) ?? ()
+                    let st_f = std.sys.Fs.stat(final_path) catch { _ => return SingleDownloadOutcome { id: result.item.id, title: result.item.title, status: "succeeded", path: .Some(final_path), bytes: 0, format_ids: fmt_ids, warnings: result.warnings } }
+                    final_bytes = st_f.len
+                }
+            }
+            .VideoAndAudio { video, audio } => {
+                let v_path = "$stem_path.video.${video.container}"
+                let a_path = "$stem_path.audio.${audio.container}"
+                if extras.is_empty() && mh_dl.is_already_complete(final_path, out_ext, .None) {
+                    let st_f = std.sys.Fs.stat(final_path) catch { _ => return SingleDownloadOutcome { id: result.item.id, title: result.item.title, status: "succeeded", path: .Some(final_path), bytes: 0, format_ids: fmt_ids, warnings: result.warnings } }
+                    final_bytes = st_f.len
+                } else {
+                    if !mh_dl.is_already_complete(v_path, video.container, video.content_length) {
+                        let _ = download_stream_with_refresh(norm, video, v_path, net_cfg, dl_opts, po_cfg, locale, matrix)?
+                    }
+                    if !mh_dl.is_already_complete(a_path, audio.container, audio.content_length) {
+                        let _ = download_stream_with_refresh(norm, audio, a_path, net_cfg, dl_opts, po_cfg, locale, matrix)?
+                    }
+                    mh_dl.mux_video_audio(v_path, video.container, a_path, audio.container, final_path, out_ext, extras, args.ffmpeg_bin)?
+                    std.sys.Fs.remove(v_path) ?? ()
+                    std.sys.Fs.remove(a_path) ?? ()
+                    let st_f = std.sys.Fs.stat(final_path) catch { _ => return SingleDownloadOutcome { id: result.item.id, title: result.item.title, status: "succeeded", path: .Some(final_path), bytes: 0, format_ids: fmt_ids, warnings: result.warnings } }
+                    final_bytes = st_f.len
+                }
+            }
+        }
+    }
+
+    if args.embed_subs && !args.write_subs && !args.write_auto_subs {
+        for sp in saved_subs { std.sys.Fs.remove(sp) ?? () }
+    }
+
+    let info_json_path: Option<str> = .None
+    if args.write_info_json {
+        let p = "$stem_path.info.json"
+        mh_dl.atomic_write_bytes(p, std.bytes.of_str(std.json.encode(result)))?
+        info_json_path = .Some(p)
+    }
+    let desc_path: Option<str> = .None
+    if args.write_description {
+        if result.item.description is .Some(desc) {
+            let p = "$stem_path.description"
+            mh_dl.atomic_write_bytes(p, std.bytes.of_str(desc))?
+            desc_path = .Some(p)
+        }
+    }
+    let thumb_path: Option<str> = .None
+    if args.write_thumbnail {
+        if pick_largest_thumbnail(result.item.thumbnails) is .Some(th) {
+            let ext = thumbnail_ext(th.url)
+            let p = "$stem_path.thumb.$ext"
+            let tr = try mh_dl.download_sidecar(net_cfg, th.url, p, false)
+            match tr {
+                .Ok(_) => thumb_path = .Some(p)
+                .Err(err) => result.warnings.push("thumbnail download failed: ${err.summary()}")
+            }
+        }
+    }
+
+    if !args.skip_download {
+        if args.download_archive is .Some(arch_path) {
+            append_download_archive(arch_path, result.item.plugin_id, result.item.id)?
+        }
+    }
+
+    SingleDownloadOutcome {
+        id: result.item.id
+        title: result.item.title
+        status: if args.skip_download { "skipped_download" } else { "succeeded" }
+        path: .Some(final_path)
+        bytes: final_bytes
+        format_ids: fmt_ids
+        subtitles: saved_subs
+        embedded_subs: extras.subtitles.len()
+        embedded_chapters: extras.chapters.len()
+        warnings: result.warnings
+        info_json: info_json_path
+        thumbnail: thumb_path
+        description: desc_path
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let raw_args = std.os.args()
+        let args = parse_args(raw_args) catch {
+            e => return emit_error(e, false)
+        }
+        if args.show_version {
+            std.sys.Stdio.write_out("mhb $VERSION\n") ?? ()
+            return 0
+        }
+        if args.show_help || args.subcommand.is_empty() {
+            print_help()
+            return if args.show_help { 0 } else { 2 }
+        }
+
+        // Offline zero-network fast path (`plugins list`)
+        if args.subcommand == "plugins" {
+            let matrix = mh_plugin_youtube.ClientMatrix.builtin()
+            let manifests: Vec<mh_types.PluginManifest> = [mh_plugin_youtube.youtube_manifest(matrix)]
+            if args.json {
+                std.sys.Stdio.write_out("${std.json.encode(manifests)}\n") ?? ()
+            } else {
+                std.sys.Stdio.write_out("ID           VERSION       DOMAINS\n") ?? ()
+                for m in manifests {
+                    std.sys.Stdio.write_out("${m.id}      ${m.version}   ${std.text.join(m.domains, ", ")}\n") ?? ()
+                }
+            }
+            return 0
+        }
+
+        let cache_dir = args.cache_dir ?? default_cache_dir()
+        let matrix: mh_plugin_youtube.ClientMatrix = if args.client_matrix is .Some(mp) {
+            let raw = std.sys.Fs.read_text(mp) ?? ""
+            mh_plugin_youtube.ClientMatrix.parse_and_validate(raw) catch {
+                e => return emit_error(e, args.json)
+            }
+        } else {
+            mh_plugin_youtube.ClientMatrix.load_from_cache_or_builtin(cache_dir)
+        }
+        let cookie_jar: mh_net.CookieJar = if args.cookies is .Some(cp) {
+            mh_net.CookieJar.from_netscape_file(cp) catch {
+                e => return emit_error(e, args.json)
+            }
+        } else {
+            mh_net.CookieJar.empty()
+        }
+        let env_proxy: Option<str> = if std.sys.Env.var("HTTPS_PROXY") is .Some(p) { .Some(p) }
+            else if std.sys.Env.var("HTTP_PROXY") is .Some(p) { .Some(p) }
+            else if std.sys.Env.var("https_proxy") is .Some(p) { .Some(p) }
+            else if std.sys.Env.var("http_proxy") is .Some(p) { .Some(p) }
+            else { .None }
+        let net_cfg = mh_net.NetConfig {
+            timeout_secs: args.socket_timeout
+            read_timeout_secs: args.socket_timeout
+            max_retries: args.retries
+            cookies: cookie_jar
+            proxy: if args.proxy.is_some() { args.proxy.clone() } else { env_proxy }
+            block_private_ips: true
+        }
+        let po_cfg = mh_plugin_youtube.PoTokenConfig {
+            static_token: args.po_token.clone()
+            bgutil_url: args.po_token_url.clone()
+        }
+        let locale = mh_plugin_youtube.LocaleConfig.new(.Some(args.hl.clone()), args.gl.clone())
+
+        provide { tls.awslc.Sys, tls.awslc.Live, http.Client.Host, LiveHost(net_cfg, cache_dir) } {
+            match args.subcommand {
+                "info" => {
+                    if args.positionals.is_empty() {
+                        return emit_error(mh_types.PluginError.InvalidUrl { message: "missing URL or video ID" }, args.json)
+                    }
+                    let res = try {
+                        let norm = mh_core.normalize_input_url(args.positionals[0])?
+                        if !mh_plugin_youtube.can_handle_youtube(norm) {
+                            let p = mh_core.parse_url(norm)?
+                            fail mh_types.PluginError.UnsupportedDomain { domain: p.host }
+                        }
+                        mh_plugin_youtube.extract_video(norm, po_cfg, locale, matrix)?
+                    }
+                    match res {
+                        .Ok(r) => {
+                            if args.json {
+                                std.sys.Stdio.write_out("${std.json.encode(r)}\n") ?? ()
+                            } else {
+                                std.sys.Stdio.write_out("Title: ${r.item.title}\nID: ${r.item.id}\nFormats: ${r.item.formats.len()}\nSubtitles: ${r.item.subtitles.len()}\nChapters: ${r.item.chapters.len()}\n") ?? ()
+                            }
+                            0
+                        }
+                        .Err(e) => emit_error(e, args.json)
+                    }
+                }
+                "formats" => {
+                    if args.positionals.is_empty() {
+                        return emit_error(mh_types.PluginError.InvalidUrl { message: "missing URL or video ID" }, args.json)
+                    }
+                    let res = try {
+                        let norm = mh_core.normalize_input_url(args.positionals[0])?
+                        if !mh_plugin_youtube.can_handle_youtube(norm) {
+                            let p = mh_core.parse_url(norm)?
+                            fail mh_types.PluginError.UnsupportedDomain { domain: p.host }
+                        }
+                        mh_plugin_youtube.extract_video(norm, po_cfg, locale, matrix)?
+                    }
+                    match res {
+                        .Ok(r) => {
+                            if args.json {
+                                std.sys.Stdio.write_out("${std.json.encode(r.item.formats)}\n") ?? ()
+                            } else {
+                                for f in r.item.formats {
+                                    std.sys.Stdio.write_out("${f.format_id}\t${f.container}\t${f.height ?? 0}p\t${f.video_codec ?? "-"}/${f.audio_codec ?? "-"}\t${f.provenance.client_name}\n") ?? ()
+                                }
+                            }
+                            0
+                        }
+                        .Err(e) => emit_error(e, args.json)
+                    }
+                }
+                "search" => {
+                    if args.positionals.is_empty() {
+                        return emit_error(mh_types.PluginError.InvalidUrl { message: "missing search query" }, args.json)
+                    }
+                    let opts = mh_types.SearchQueryOptions {
+                        sort: args.sort.clone()
+                        upload_date: args.upload_date.clone()
+                        duration: args.duration.clone()
+                        kind: args.kind.clone()
+                        features: args.features.clone()
+                        limit: if args.limit.is_some() { args.limit } else { .Some(15) }
+                        continuation: args.continuation.clone()
+                    }
+                    let res = try mh_plugin_youtube.search_youtube(args.positionals[0], opts, locale)
+                    match res {
+                        .Ok(page) => {
+                            if args.json {
+                                std.sys.Stdio.write_out("${std.json.encode(page)}\n") ?? ()
+                            } else {
+                                for item in page.items {
+                                    std.sys.Stdio.write_out("${item.id}\t${item.title}\n") ?? ()
+                                }
+                            }
+                            0
+                        }
+                        .Err(e) => emit_error(e, args.json)
+                    }
+                }
+                "browse" => {
+                    if args.positionals.is_empty() {
+                        return emit_error(mh_types.PluginError.InvalidUrl { message: "missing browse URL or ID" }, args.json)
+                    }
+                    let res = try {
+                        let norm = mh_core.normalize_browse_url(args.positionals[0])?
+                        mh_plugin_youtube.browse_youtube(norm, args.continuation, locale)?
+                    }
+                    match res {
+                        .Ok(page) => {
+                            if args.limit is .Some(lim) {
+                                if page.items.len() > lim { page.items.truncate(lim) }
+                            }
+                            if args.json {
+                                std.sys.Stdio.write_out("${std.json.encode(page)}\n") ?? ()
+                            } else {
+                                for item in page.items {
+                                    std.sys.Stdio.write_out("${item.id}\t${item.title}\n") ?? ()
+                                }
+                            }
+                            0
+                        }
+                        .Err(e) => emit_error(e, args.json)
+                    }
+                }
+                "download" => {
+                    let preset_str = args.format_spec.clone() ?? "best"
+                    if args.batch_file is .Some(bf) {
+                        let content = std.sys.Fs.read_text(bf) catch {
+                            _ => return emit_error(mh_types.PluginError.Io { message: "failed reading batch file '$bf'" }, args.json)
+                        }
+                        let entries = parse_batch_entries(content)
+                        let eff_preset = if args.positionals.len() > 0 { args.positionals[0].clone() } else { preset_str.clone() }
+                        let succeeded: u64 = 0
+                        let skipped: u64 = 0
+                        let failed: u64 = 0
+                        let outcomes: Vec<SingleDownloadOutcome> = []
+                        for idx in 0..entries.len() {
+                            let r = try download_single_video(entries[idx], eff_preset, args, net_cfg, po_cfg, locale, matrix, .Some(idx + 1), .None)
+                            match r {
+                                .Ok(o) => {
+                                    if o.status == "skipped" { skipped += 1 } else { succeeded += 1 }
+                                    outcomes.push(o)
+                                }
+                                .Err(e) => {
+                                    if (e is .DiskLimit { .. }) || !args.ignore_errors {
+                                        return emit_error(e, args.json)
+                                    }
+                                    failed += 1
+                                    outcomes.push(SingleDownloadOutcome { id: entries[idx].clone(), title: entries[idx].clone(), status: "failed", error: .Some(e.summary()) })
+                                }
+                            }
+                        }
+                        if args.json {
+                            std.sys.Stdio.write_out("{\"batch_file\":${mh_plugin_youtube.json_quote(bf)},\"total\":${entries.len()},\"succeeded\":$succeeded,\"skipped\":$skipped,\"failed\":$failed,\"items\":${std.json.encode(outcomes)}}\n") ?? ()
+                        } else {
+                            std.sys.Stdio.eprintln("Complete: $succeeded succeeded, $skipped skipped, $failed failed (of ${entries.len()})")
+                        }
+                        return if failed > 0 && succeeded == 0 && skipped == 0 { 1 } else { 0 }
+                    }
+                    if args.positionals.is_empty() {
+                        return emit_error(mh_types.PluginError.InvalidUrl { message: "missing URL or video ID for download" }, args.json)
+                    }
+                    let target = args.positionals[0].clone()
+                    if args.format_spec.is_none() && args.positionals.len() > 1 {
+                        preset_str = args.positionals[1].clone()
+                    }
+                    if is_playlist_or_channel_url(target) {
+                        let norm = mh_core.normalize_browse_url(target) catch { e => return emit_error(e, args.json) }
+                        let page = mh_plugin_youtube.browse_youtube(norm, .None, locale) catch { e => return emit_error(e, args.json) }
+                        let indices: Vec<u64> = if args.playlist_items is .Some(pi) {
+                            parse_playlist_items(pi, page.items.len()) catch { e => return emit_error(e, args.json) }
+                        } else {
+                            let all: Vec<u64> = []
+                            let cap = args.limit ?? page.items.len()
+                            if cap > page.items.len() { cap = page.items.len() }
+                            for i in 1..=cap { all.push(i) }
+                            all
+                        }
+                        let succeeded: u64 = 0
+                        let skipped: u64 = 0
+                        let failed: u64 = 0
+                        let outcomes: Vec<SingleDownloadOutcome> = []
+                        for idx1 in indices {
+                            let card = page.items[idx1 - 1]
+                            let r = try download_single_video(card.url, preset_str, args, net_cfg, po_cfg, locale, matrix, .Some(idx1), page.title)
+                            match r {
+                                .Ok(o) => {
+                                    if o.status == "skipped" { skipped += 1 } else { succeeded += 1 }
+                                    outcomes.push(o)
+                                }
+                                .Err(e) => {
+                                    if (e is .DiskLimit { .. }) || !args.ignore_errors {
+                                        return emit_error(e, args.json)
+                                    }
+                                    failed += 1
+                                    outcomes.push(SingleDownloadOutcome { id: card.id.clone(), title: card.title.clone(), status: "failed", error: .Some(e.summary()) })
+                                }
+                            }
+                        }
+                        if args.json {
+                            std.sys.Stdio.write_out("{\"playlist_url\":${mh_plugin_youtube.json_quote(norm)},\"total\":${indices.len()},\"succeeded\":$succeeded,\"skipped\":$skipped,\"failed\":$failed,\"items\":${std.json.encode(outcomes)}}\n") ?? ()
+                        }
+                        return if failed > 0 && succeeded == 0 && skipped == 0 { 1 } else { 0 }
+                    }
+                    let res = try download_single_video(target, preset_str, args, net_cfg, po_cfg, locale, matrix, .None, .None)
+                    match res {
+                        .Ok(outcome) => {
+                            if args.json {
+                                std.sys.Stdio.write_out("${std.json.encode(outcome)}\n") ?? ()
+                            } else {
+                                std.sys.Stdio.write_out("${outcome.status}: ${outcome.path ?? outcome.id} (${outcome.bytes} bytes)\n") ?? ()
+                            }
+                            0
+                        }
+                        .Err(e) => emit_error(e, args.json)
+                    }
+                }
+                other => emit_error(mh_types.PluginError.InvalidUrl { message: "unknown command '$other'" }, args.json)
+            }
+        }
+    }
+}

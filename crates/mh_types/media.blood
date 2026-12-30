@@ -1,0 +1,165 @@
+/// Core media metadata, format provenance, subtitles, chapters, and paginated feed models.
+namespace mh_types
+
+/// Image thumbnail associated with a media item or feed card.
+@derive(std.Json, Eq, Show)
+pub struct Thumbnail {
+    pub url: str
+    pub width: Option<u32> = .None
+    pub height: Option<u32> = .None
+}
+
+/// A manual or auto-generated (ASR) / auto-translated subtitle track.
+@derive(std.Json, Eq, Show)
+pub struct SubtitleTrack {
+    pub lang: str
+    pub name: str
+    pub url: str
+    pub is_auto: bool = false
+    pub ext: str = "vtt"
+    /// Propagated from the extracting client profile so cookieless clients never leak cookies.
+    pub send_cookies: bool = false
+}
+
+/// A timed chapter marker within a media item.
+@derive(std.Json, Eq, Show)
+pub struct Chapter {
+    pub title: str
+    pub start_secs: u64
+    pub end_secs: Option<u64> = .None
+}
+
+/// Records which InnerTube client profile and timestamp produced a `MediaFormat`.
+@derive(std.Json, Eq, Show)
+pub struct FormatProvenance {
+    pub client_name: str
+    pub client_version: str
+    pub extracted_at_unix: u64
+    pub direct_url: bool = true
+    pub note: Option<str> = .None
+}
+
+/// HTTP header key/value entry (JSON-friendly deterministic list).
+@derive(std.Json, Eq, Show)
+pub struct HeaderEntry {
+    pub name: str
+    pub value: str
+}
+
+/// A single downloadable or playable stream variant.
+@derive(std.Json, Show)
+pub struct MediaFormat {
+    pub format_id: str
+    pub url: str
+    pub container: str
+    pub mime_type: Option<str> = .None
+    pub video_codec: Option<str> = .None
+    pub audio_codec: Option<str> = .None
+    pub width: Option<u32> = .None
+    pub height: Option<u32> = .None
+    pub fps: Option<f64> = .None
+    pub bitrate_bps: Option<u64> = .None
+    pub audio_sample_rate: Option<u32> = .None
+    pub audio_channels: Option<u8> = .None
+    pub content_length: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub dynamic_range: Option<str> = .None
+    @std.Json(omit_empty)
+    pub quality_label: Option<str> = .None
+    pub has_video: bool = false
+    pub has_audio: bool = false
+    pub is_hls: bool = false
+    pub language: Option<str> = .None
+    pub audio_track_id: Option<str> = .None
+    pub is_default_audio: bool = false
+    pub is_drc: bool = false
+    pub send_cookies: bool = false
+    @std.Json(omit_empty)
+    pub resume_key: Option<str> = .None
+    pub headers: Vec<HeaderEntry> = []
+    pub provenance: FormatProvenance
+}
+
+pub fn MediaFormat.is_progressive(fmt: MediaFormat) -> bool {
+    fmt.has_video && fmt.has_audio
+}
+
+pub fn MediaFormat.is_video_only(fmt: MediaFormat) -> bool {
+    fmt.has_video && !fmt.has_audio
+}
+
+pub fn MediaFormat.is_audio_only(fmt: MediaFormat) -> bool {
+    !fmt.has_video && fmt.has_audio
+}
+
+/// Looks up a header value case-insensitively on a `MediaFormat`.
+pub fn MediaFormat.header(fmt: MediaFormat, key: str) -> Option<str> {
+    let target = std.text.ascii_lower_str(key)
+    for h in fmt.headers {
+        if std.text.ascii_lower_str(h.name) == target {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+/// Complete metadata and available formats for a single media item.
+@derive(std.Json, Show)
+pub struct MediaItem {
+    pub id: str
+    pub plugin_id: str
+    pub url: str
+    pub title: str
+    pub description: Option<str> = .None
+    pub channel_name: Option<str> = .None
+    pub channel_id: Option<str> = .None
+    pub duration_secs: Option<u64> = .None
+    pub view_count: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub like_count: Option<u64> = .None
+    pub upload_date: Option<str> = .None
+    pub is_live: bool = false
+    pub thumbnails: Vec<Thumbnail> = []
+    pub formats: Vec<MediaFormat> = []
+    pub subtitles: Vec<SubtitleTrack> = []
+    pub chapters: Vec<Chapter> = []
+}
+
+/// Result returned by `SitePlugin.extract`.
+@derive(std.Json, Show)
+pub struct ExtractResult {
+    pub item: MediaItem
+    pub warnings: Vec<str> = []
+}
+
+/// Kind of entity represented by a lightweight `MediaCard`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum MediaCardKind {
+    Video
+    Channel
+    Playlist
+    Live
+}
+
+/// Lightweight summary card returned by search, channel, and playlist endpoints.
+@derive(std.Json, Eq, Show)
+pub struct MediaCard {
+    pub id: str
+    pub plugin_id: str
+    pub kind: MediaCardKind
+    pub url: str
+    pub title: str
+    pub subtitle: Option<str> = .None
+    pub channel_name: Option<str> = .None
+    pub duration_text: Option<str> = .None
+    pub view_count_text: Option<str> = .None
+    pub thumbnails: Vec<Thumbnail> = []
+}
+
+/// Single page of search or browse results with an optional continuation token.
+@derive(std.Json, Eq, Show)
+pub struct FeedPage {
+    pub title: Option<str> = .None
+    pub items: Vec<MediaCard> = []
+    pub continuation: Option<str> = .None
+}

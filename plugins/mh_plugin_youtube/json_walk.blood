@@ -1,0 +1,171 @@
+/// Defensive JSON navigation helpers over `std.json.Value` for deeply nested InnerTube payloads.
+/// Every helper returns `Option` and never traps on missing keys or unexpected types.
+namespace mh_plugin_youtube
+
+/// Walks object keys and numeric array indices without cloning intermediate containers.
+pub fn walk_json(root: std.json.Value, path: [str]) -> Option<view std.json.Value> {
+    let cur: view std.json.Value = root
+    for seg in path {
+        match cur {
+            .Object { .. } => {
+                let .Some(next) = cur.get_view(seg) else { return .None }
+                cur = next
+            }
+            .List(_) => {
+                let idx = std.num.parse_u64(seg) catch { _ => return .None }
+                let .Some(next) = cur.at_view(idx) else { return .None }
+                cur = next
+            }
+            _ => return .None
+        }
+    }
+    .Some(cur)
+}
+
+pub fn walk_str(root: std.json.Value, path: [str]) -> Option<str> {
+    let .Some(v) = walk_json(root, path) else { return .None }
+    match v {
+        .Str(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+pub fn walk_u64(root: std.json.Value, path: [str]) -> Option<u64> {
+    let .Some(v) = walk_json(root, path) else { return .None }
+    match v {
+        .Number(raw) => {
+            let n = std.num.parse_u64(raw.text.trim()) catch { _ => return .None }
+            .Some(n)
+        }
+        .Str(s) => {
+            let n = std.num.parse_u64(s.trim()) catch { _ => return .None }
+            .Some(n)
+        }
+        _ => .None
+    }
+}
+
+pub fn walk_f64(root: std.json.Value, path: [str]) -> Option<f64> {
+    let .Some(v) = walk_json(root, path) else { return .None }
+    match v {
+        .Number(raw) => {
+            let f = std.num.parse_f64(raw.text.trim()) catch { _ => return .None }
+            if f == f { .Some(f) } else { .None }
+        }
+        .Str(s) => {
+            let f = std.num.parse_f64(s.trim()) catch { _ => return .None }
+            if f == f { .Some(f) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+pub fn walk_bool(root: std.json.Value, path: [str]) -> Option<bool> {
+    let .Some(v) = walk_json(root, path) else { return .None }
+    match v {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+pub fn walk_array_len(root: std.json.Value, path: [str]) -> u64 {
+    let .Some(v) = walk_json(root, path) else { return 0 }
+    match v {
+        .List(items) => items.len()
+        _ => 0
+    }
+}
+
+/// Extracts human-readable text from plain strings, `simpleText`, `runs[]`, or lockup `content`.
+pub fn extract_text(val: std.json.Value) -> Option<str> {
+    match val {
+        .Str(s) => {
+            let t = s.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .Object { .. } => {
+            if val.get_view("simpleText") is .Some(.Str(st)) {
+                let t = st.trim()
+                if !t.is_empty() { return .Some(t) }
+            }
+            if val.get_view("content") is .Some(.Str(ct)) {
+                let t = ct.trim()
+                if !t.is_empty() { return .Some(t) }
+            }
+            if val.get_view("runs") is .Some(.List(runs)) {
+                let out = ""
+                for run in runs.view_of() {
+                    if run.get_view("text") is .Some(.Str(rt)) {
+                        out.push(rt.clone())
+                    }
+                }
+                let t = out.trim()
+                if !t.is_empty() { return .Some(t) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn walk_text(root: std.json.Value, path: [str]) -> Option<str> {
+    let .Some(v) = walk_json(root, path) else { return .None }
+    extract_text(v.to_owned())
+}
+
+/// Extracts thumbnails from `{ thumbnails: [...] }` or `[...]`.
+pub fn extract_thumbnails(val: std.json.Value) -> Vec<mh_types.Thumbnail> {
+    let out: Vec<mh_types.Thumbnail> = []
+    let arr_opt: Option<view std.json.Value> = match val {
+        .List(_) => .Some(val)
+        .Object { .. } => val.get_view("thumbnails")
+        _ => .None
+    }
+    let .Some(.List(items)) = arr_opt else { return out }
+    for entry in items.view_of() {
+        let .Some(.Str(url_v)) = entry.get_view("url") else { continue }
+        let width: Option<u32> = walk_u64(entry.clone(), ["width"]).map { move n => n.to_u32() }
+        let height: Option<u32> = walk_u64(entry.clone(), ["height"]).map { move n => n.to_u32() }
+        out.push(mh_types.Thumbnail { url: url_v.clone(), width, height })
+    }
+    out
+}
+
+/// Extracts a pagination continuation token from classic or modern ViewModel continuation renderers.
+pub fn extract_continuation_token(item: std.json.Value) -> Option<str> {
+    if walk_str(item, ["continuationItemRenderer", "continuationEndpoint", "continuationCommand", "token"]) is .Some(t) {
+        return .Some(t)
+    }
+    walk_str(item, ["continuationItemViewModel", "continuationCommand", "innertubeCommand", "continuationCommand", "token"])
+}
+
+/// Minimal JSON string literal encoder (safe for InnerTube POST request bodies).
+pub fn json_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b < 0x20 {
+            let hex_chars: [u8; 16] = b"0123456789abcdef"
+            out.push_str("\\u00")
+            out.push_byte(hex_chars[(b >> 4).to_u64()])
+            out.push_byte(hex_chars[(b & 0x0f).to_u64()])
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+/// Parses a JSON string into `std.json.Value`.
+pub fn parse_json_value(raw: str) -> std.json.Value fails { mh_types.PluginError } {
+    std.json.Value.parse(raw) catch {
+        e => fail mh_types.PluginError.Parse { context: "InnerTube JSON", message: "$e" }
+    }
+}

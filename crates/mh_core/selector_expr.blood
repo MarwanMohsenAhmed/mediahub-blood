@@ -1,0 +1,590 @@
+/// yt-dlp-compatible `-f` format selector expression parser/evaluator and `-S/--format-sort`.
+namespace mh_core
+
+pub const DEFAULT_SELECTOR: str = "bestvideo+bestaudio/best"
+
+/// Output of `select_with_expression`.
+@derive(Show)
+pub enum FormatSelection {
+    Single { format: mh_types.MediaFormat }
+    Merge { video: mh_types.MediaFormat, audio: mh_types.MediaFormat }
+    Multiple { formats: Vec<mh_types.MediaFormat> }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SelectorScope {
+    Combined
+    VideoOnly
+    AudioOnly
+    Any
+    HasVideo
+    HasAudio
+}
+
+@derive(Copy, Eq, Show)
+pub enum FilterOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    StartsWith
+    EndsWith
+    Contains
+    IContains
+}
+
+@derive(Eq, Show)
+pub struct SelectorFilter {
+    pub negate: bool
+    pub field: str
+    pub op: FilterOp
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub enum TermKind {
+    Best { scope: SelectorScope }
+    Worst { scope: SelectorScope }
+    All
+    FormatId { id: str }
+}
+
+@derive(Eq, Show)
+pub struct SelectorTerm {
+    pub kind: TermKind
+    pub filters: Vec<SelectorFilter> = []
+}
+
+@derive(Eq, Show)
+pub enum SelectorAlt {
+    Single { term: SelectorTerm }
+    Merge { video: SelectorTerm, audio: SelectorTerm }
+}
+
+@derive(Eq, Show)
+pub struct SortKeySpec {
+    pub key: str
+    pub ascending: bool = false
+}
+
+/// Returns true if `-f` string uses expression syntax rather than a simple preset/ID.
+pub fn is_selector_expression(spec: str) -> bool {
+    let t = std.text.ascii_lower_str(spec.trim())
+    t.contains("[")
+        || t.contains("/")
+        || t.contains("*")
+        || t.starts_with("bestvideo")
+        || t.starts_with("bestaudio")
+        || t.starts_with("worst")
+        || t == "all"
+}
+
+/// Maps a simple preset string onto its equivalent expression when `-S` is supplied.
+pub fn preset_to_expression(preset: str) -> str {
+    let t = std.text.ascii_lower_str(preset.trim())
+    match t {
+        "" | "best" => DEFAULT_SELECTOR
+        "progressive" | "single" | "muxed" => "best[vcodec!=none][acodec!=none]"
+        "audio" | "audio-only" => "bestaudio/best"
+        _ => {
+            if t.ends_with("p") && t.len() > 1 {
+                let dv: view str = t[..(t.len() - 1)]
+                let h = std.num.parse_u64(dv.to_owned()) catch { _ => 0 }
+                if h >= 144 {
+                    return "bestvideo[height<=$h]+bestaudio/best[height<=$h]/best"
+                }
+            }
+            let num = std.num.parse_u64(t) catch { _ => 0 }
+            if num == 144 || num == 240 || num == 360 || num == 480 || num == 720
+                || num == 1080 || num == 1440 || num == 2160 || num == 4320
+            {
+                return "bestvideo[height<=$num]+bestaudio/best[height<=$num]/best"
+            }
+            preset.trim().clone()
+        }
+    }
+}
+
+/// Parses `-S/--format-sort` comma-separated keys (`+` = ascending, `~` ignored).
+pub fn parse_sort_spec(spec: str) -> Vec<SortKeySpec> fails { mh_types.PluginError } {
+    let out: Vec<SortKeySpec> = []
+    for raw in spec.split(",") {
+        let t = raw.trim()
+        if t.is_empty() { continue }
+        let ascending = false
+        let name = t.clone()
+        if name.starts_with("+") {
+            ascending = true
+            let rest: view str = name[1..]
+            name = rest.to_owned().trim()
+        } else if name.starts_with("~") {
+            let rest: view str = name[1..]
+            name = rest.to_owned().trim()
+        }
+        let key = std.text.ascii_lower_str(name)
+        match key {
+            "res" | "fps" | "hdr" | "vcodec" | "acodec" | "ext"
+            | "filesize" | "size" | "br" | "tbr" | "abr" | "vbr"
+            | "lang" | "quality" | "proto" | "protocol" | "id" => {
+                out.push(SortKeySpec { key, ascending })
+            }
+            other => fail mh_types.PluginError.InvalidUrl {
+                message: "unknown format sort key '$other'"
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_filter_expr(raw: str) -> SelectorFilter fails { mh_types.PluginError } {
+    let t = raw.trim()
+    if t.is_empty() {
+        fail mh_types.PluginError.Parse { context: "selector filter", message: "empty filter []" }
+    }
+    let negate = false
+    if t.starts_with("!") {
+        negate = true
+        let rest: view str = t[1..]
+        t = rest.to_owned().trim()
+    }
+    let op_pos: Option<u64> = .None
+    let op_len: u64 = 1
+    let op: FilterOp = .Eq
+    let len = t.len()
+    loop (i: u64 = 0) {
+        if i >= len { break }
+        let b = t.byte(i)
+        let next: u8 = if i + 1 < len { t.byte(i + 1) } else { 0 }
+        let next2: u8 = if i + 2 < len { t.byte(i + 2) } else { 0 }
+        if b == '!' && next == '^' && next2 == '=' { negate = !negate; op_pos = .Some(i); op_len = 3; op = .StartsWith; break }
+        if b == '!' && next == '$' && next2 == '=' { negate = !negate; op_pos = .Some(i); op_len = 3; op = .EndsWith; break }
+        if b == '!' && next == '*' && next2 == '=' { negate = !negate; op_pos = .Some(i); op_len = 3; op = .Contains; break }
+        if b == '!' && next == '~' && next2 == '=' { negate = !negate; op_pos = .Some(i); op_len = 3; op = .IContains; break }
+        if b == '!' && next == '=' { op_pos = .Some(i); op_len = 2; op = .Ne; break }
+        if b == '<' && next == '=' { op_pos = .Some(i); op_len = 2; op = .Le; break }
+        if b == '>' && next == '=' { op_pos = .Some(i); op_len = 2; op = .Ge; break }
+        if b == '^' && next == '=' { op_pos = .Some(i); op_len = 2; op = .StartsWith; break }
+        if b == '$' && next == '=' { op_pos = .Some(i); op_len = 2; op = .EndsWith; break }
+        if b == '*' && next == '=' { op_pos = .Some(i); op_len = 2; op = .Contains; break }
+        if b == '~' && next == '=' { op_pos = .Some(i); op_len = 2; op = .IContains; break }
+        if b == '=' { op_pos = .Some(i); op_len = 1; op = .Eq; break }
+        if b == '<' { op_pos = .Some(i); op_len = 1; op = .Lt; break }
+        if b == '>' { op_pos = .Some(i); op_len = 1; op = .Gt; break }
+        continue(i + 1)
+    }
+    let .Some(pos) = op_pos else {
+        fail mh_types.PluginError.Parse { context: "selector filter", message: "missing operator in '[$raw]'" }
+    }
+    let fv: view str = t[..pos]
+    let field = std.text.ascii_lower_str(fv.to_owned().trim())
+    let vv: view str = t[(pos + op_len)..]
+    let value = vv.to_owned().trim()
+    // Strip optional matching quotes around value
+    if value.len() >= 2 && ((value.starts_with("\"") && value.ends_with("\"")) || (value.starts_with("'") && value.ends_with("'"))) {
+        let inner: view str = value[1..(value.len() - 1)]
+        value = inner.to_owned()
+    }
+    SelectorFilter { negate, field, op, value }
+}
+
+priv fn parse_term(raw: str) -> SelectorTerm fails { mh_types.PluginError } {
+    let t = raw.trim()
+    if t.is_empty() {
+        fail mh_types.PluginError.Parse { context: "format selector", message: "empty selector term" }
+    }
+    let first_bracket = t.find("[") catch { std.NotFound => t.len() }
+    let wv: view str = t[..first_bracket]
+    let word = wv.to_owned().trim()
+    let lw = std.text.ascii_lower_str(word)
+    let kind: TermKind = match lw {
+        "best" | "b" => TermKind.Best { scope: .Combined }
+        "bestvideo" | "bv" => TermKind.Best { scope: .VideoOnly }
+        "bestaudio" | "ba" => TermKind.Best { scope: .AudioOnly }
+        "best*" | "b*" => TermKind.Best { scope: .Any }
+        "bestvideo*" | "bv*" => TermKind.Best { scope: .HasVideo }
+        "bestaudio*" | "ba*" => TermKind.Best { scope: .HasAudio }
+        "worst" | "w" => TermKind.Worst { scope: .Combined }
+        "worstvideo" | "wv" => TermKind.Worst { scope: .VideoOnly }
+        "worstaudio" | "wa" => TermKind.Worst { scope: .AudioOnly }
+        "worst*" | "w*" => TermKind.Worst { scope: .Any }
+        "worstvideo*" | "wv*" => TermKind.Worst { scope: .HasVideo }
+        "worstaudio*" | "wa*" => TermKind.Worst { scope: .HasAudio }
+        "all" => TermKind.All
+        _ => {
+            if word.is_empty() {
+                fail mh_types.PluginError.Parse { context: "format selector", message: "missing selector keyword in '$raw'" }
+            }
+            for i in 0..word.len() {
+                let b = word.byte(i)
+                if !(is_ascii_alnum(b) || b == '-' || b == '_' || b == '.') {
+                    fail mh_types.PluginError.Parse { context: "format selector", message: "invalid format token '$word'" }
+                }
+            }
+            TermKind.FormatId { id: word }
+        }
+    }
+    let filters: Vec<SelectorFilter> = []
+    let len = t.len()
+    loop (i: u64 = first_bracket) {
+        let j = loop (k: u64 = i) {
+            if k >= len || !is_ascii_ws(t.byte(k)) { break k }
+            continue(k + 1)
+        }
+        if j >= len { break }
+        if t.byte(j) != '[' {
+            fail mh_types.PluginError.Parse { context: "format selector", message: "unexpected trailing text in '$raw'" }
+        }
+        let close = t.find_from("]", j + 1) catch {
+            std.NotFound => fail mh_types.PluginError.Parse { context: "format selector", message: "unclosed '[' in '$raw'" }
+        }
+        let inner: view str = t[(j + 1)..close]
+        filters.push(parse_filter_expr(inner.to_owned())?)
+        continue(close + 1)
+    }
+    SelectorTerm { kind, filters }
+}
+
+/// Splits `s` on `delim` outside `[...]`.
+priv fn split_outside_brackets(s: str, delim: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '[' { depth += 1 }
+        else if b == ']' && depth > 0 { depth -= 1 }
+        else if b == delim && depth == 0 {
+            let part: view str = s[start..i]
+            out.push(part.to_owned())
+            start = i + 1
+        }
+    }
+    let tail: view str = s[start..]
+    out.push(tail.to_owned())
+    out
+}
+
+/// Parses a full yt-dlp format selector expression.
+pub fn parse_selector_expression(expr: str) -> Vec<SelectorAlt> fails { mh_types.PluginError } {
+    let trimmed = expr.trim()
+    if trimmed.is_empty() {
+        fail mh_types.PluginError.Parse { context: "format selector", message: "empty selector expression" }
+    }
+    let alts: Vec<SelectorAlt> = []
+    for raw_alt in split_outside_brackets(trimmed, '/') {
+        let alt_t = raw_alt.trim()
+        if alt_t.is_empty() {
+            fail mh_types.PluginError.Parse { context: "format selector", message: "empty alternative in '$expr'" }
+        }
+        let parts = split_outside_brackets(alt_t, '+')
+        if parts.len() == 1 {
+            alts.push(SelectorAlt.Single { term: parse_term(parts[0])? })
+        } else if parts.len() == 2 {
+            alts.push(SelectorAlt.Merge {
+                video: parse_term(parts[0])?
+                audio: parse_term(parts[1])?
+            })
+        } else {
+            fail mh_types.PluginError.Parse {
+                context: "format selector"
+                message: "merge '+' supports exactly 2 streams in '$alt_t'"
+            }
+        }
+    }
+    alts
+}
+
+priv fn parse_numeric_with_unit(raw: str) -> Option<f64> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let mult: f64 = 1.0
+    let body = t.clone()
+    let last = t.byte(t.len() - 1)
+    if last == 'k' || last == 'K' {
+        mult = 1024.0
+        let v: view str = t[..(t.len() - 1)]
+        body = v.to_owned()
+    } else if last == 'm' || last == 'M' {
+        mult = 1024.0 * 1024.0
+        let v: view str = t[..(t.len() - 1)]
+        body = v.to_owned()
+    } else if last == 'g' || last == 'G' {
+        mult = 1024.0 * 1024.0 * 1024.0
+        let v: view str = t[..(t.len() - 1)]
+        body = v.to_owned()
+    }
+    let val = std.num.parse_f64(body) catch { _ => return .None }
+    if val != val { return .None }
+    .Some(val * mult)
+}
+
+priv fn format_res(fmt: mh_types.MediaFormat) -> Option<f64> {
+    match (fmt.width, fmt.height) {
+        (.Some(w), .Some(h)) => {
+            let m = if w < h { w } else { h }
+            .Some(m.to_f64())
+        }
+        (.None, .Some(h)) => .Some(h.to_f64())
+        _ => .None
+    }
+}
+
+priv fn vcodec_rank_expr(fmt: mh_types.MediaFormat) -> u8 {
+    if !fmt.has_video { return 0 }
+    let c = std.text.ascii_lower_str(fmt.video_codec ?? "")
+    if c.starts_with("av01") { 5 }
+    else if c.starts_with("vp9.2") || c.starts_with("vp09") { 4 }
+    else if c.starts_with("vp9") { 3 }
+    else if c.starts_with("avc1") || c.starts_with("avc") { 2 }
+    else { 1 }
+}
+
+priv fn acodec_rank_expr(fmt: mh_types.MediaFormat) -> u8 {
+    if !fmt.has_audio { return 0 }
+    let c = std.text.ascii_lower_str(fmt.audio_codec ?? "")
+    if c.starts_with("opus") { 3 }
+    else if c.starts_with("mp4a") || c.starts_with("aac") { 2 }
+    else { 1 }
+}
+
+priv fn filter_matches(f: SelectorFilter, fmt: mh_types.MediaFormat, duration_secs: Option<u64>) -> bool {
+    let outcome = filter_matches_raw(f, fmt, duration_secs)
+    if f.negate { !outcome } else { outcome }
+}
+
+priv fn eval_text_op(val: Option<str>, op: FilterOp, target: str) -> bool {
+    let .Some(s) = val else {
+        return op is .Ne
+    }
+    match op {
+        .Eq => std.text.eq_ignore_ascii_case(s, target)
+        .Ne => !std.text.eq_ignore_ascii_case(s, target)
+        .StartsWith => std.text.ascii_lower_str(s).starts_with(std.text.ascii_lower_str(target))
+        .EndsWith => std.text.ascii_lower_str(s).ends_with(std.text.ascii_lower_str(target))
+        .Contains => s.contains(target)
+        .IContains => std.text.ascii_lower_str(s).contains(std.text.ascii_lower_str(target))
+        _ => false
+    }
+}
+
+priv fn eval_num_op(val: Option<f64>, op: FilterOp, target_str: str) -> bool {
+    let .Some(lhs) = val else {
+        return op is .Ne
+    }
+    let .Some(rhs) = parse_numeric_with_unit(target_str) else { return false }
+    match op {
+        .Eq => lhs == rhs
+        .Ne => lhs != rhs
+        .Lt => lhs < rhs
+        .Le => lhs <= rhs
+        .Gt => lhs > rhs
+        .Ge => lhs >= rhs
+        _ => false
+    }
+}
+
+priv fn filter_matches_raw(f: SelectorFilter, fmt: mh_types.MediaFormat, duration_secs: Option<u64>) -> bool {
+    match f.field {
+        "id" => eval_text_op(.Some(fmt.format_id.clone()), f.op, f.value)
+        "ext" => eval_text_op(.Some(fmt.container.clone()), f.op, f.value)
+        "vcodec" => eval_text_op(.Some(fmt.video_codec.clone() ?? "none"), f.op, f.value)
+        "acodec" => eval_text_op(.Some(fmt.audio_codec.clone() ?? "none"), f.op, f.value)
+        "lang" | "language" => eval_text_op(fmt.language.clone(), f.op, f.value)
+        "protocol" | "proto" => eval_text_op(.Some(if fmt.is_hls { "m3u8" } else { "https" }), f.op, f.value)
+        "height" => eval_num_op(fmt.height.map { move x => x.to_f64() }, f.op, f.value)
+        "width" => eval_num_op(fmt.width.map { move x => x.to_f64() }, f.op, f.value)
+        "res" => eval_num_op(format_res(fmt), f.op, f.value)
+        "fps" => eval_num_op(fmt.fps, f.op, f.value)
+        "br" | "tbr" => eval_num_op(fmt.bitrate_bps.map { move x => x.to_f64() }, f.op, f.value)
+        "abr" => {
+            let v: Option<f64> = if fmt.is_audio_only() { fmt.bitrate_bps.map { move x => x.to_f64() } } else { .None }
+            eval_num_op(v, f.op, f.value)
+        }
+        "vbr" => {
+            let v: Option<f64> = if fmt.is_video_only() { fmt.bitrate_bps.map { move x => x.to_f64() } } else { .None }
+            eval_num_op(v, f.op, f.value)
+        }
+        "filesize" | "filesize_approx" | "size" => eval_num_op(fmt.content_length.map { move x => x.to_f64() }, f.op, f.value)
+        "channels" => eval_num_op(fmt.audio_channels.map { move x => x.to_f64() }, f.op, f.value)
+        "duration" => eval_num_op(duration_secs.map { move x => x.to_f64() }, f.op, f.value)
+        "drc" => {
+            let tv = std.text.ascii_lower_str(f.value)
+            let want = tv == "true" || tv == "1"
+            let known_bool = want || tv == "false" || tv == "0"
+            if !known_bool { return false }
+            match f.op {
+                .Eq => fmt.is_drc == want
+                .Ne => fmt.is_drc != want
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn scope_matches(scope: SelectorScope, fmt: mh_types.MediaFormat) -> bool {
+    match scope {
+        .Combined => fmt.is_progressive()
+        .VideoOnly => fmt.is_video_only()
+        .AudioOnly => fmt.is_audio_only()
+        .Any => true
+        .HasVideo => fmt.has_video
+        .HasAudio => fmt.has_audio
+    }
+}
+
+priv fn cmp_opt_f64_desc(a: Option<f64>, b: Option<f64>, ascending: bool) -> Ordering {
+    match (a, b) {
+        (.Some(x), .Some(y)) => {
+            let ord = if ascending { x.cmp(y) } else { y.cmp(x) }
+            ord
+        }
+        (.Some(_), .None) => .Less
+        (.None, .Some(_)) => .Greater
+        (.None, .None) => .Equal
+    }
+}
+
+priv fn cmp_opt_str_desc(a: Option<str>, b: Option<str>, ascending: bool) -> Ordering {
+    match (a, b) {
+        (.Some(x), .Some(y)) => {
+            if ascending { x.cmp(y) } else { y.cmp(x) }
+        }
+        (.Some(_), .None) => .Less
+        (.None, .Some(_)) => .Greater
+        (.None, .None) => .Equal
+    }
+}
+
+priv fn cmp_by_key(key: SortKeySpec, a: mh_types.MediaFormat, b: mh_types.MediaFormat) -> Ordering {
+    let asc = key.ascending
+    match key.key {
+        "res" => cmp_opt_f64_desc(format_res(a), format_res(b), asc)
+        "fps" => cmp_opt_f64_desc(a.fps, b.fps, asc)
+        "hdr" | "quality" => .Equal
+        "vcodec" => {
+            let va: Option<f64> = if a.has_video { .Some(vcodec_rank_expr(a).to_f64()) } else { .None }
+            let vb: Option<f64> = if b.has_video { .Some(vcodec_rank_expr(b).to_f64()) } else { .None }
+            cmp_opt_f64_desc(va, vb, asc)
+        }
+        "acodec" => {
+            let aa: Option<f64> = if a.has_audio { .Some(acodec_rank_expr(a).to_f64()) } else { .None }
+            let ab: Option<f64> = if b.has_audio { .Some(acodec_rank_expr(b).to_f64()) } else { .None }
+            cmp_opt_f64_desc(aa, ab, asc)
+        }
+        "ext" => cmp_opt_str_desc(.Some(a.container.clone()), .Some(b.container.clone()), asc)
+        "filesize" | "size" => cmp_opt_f64_desc(a.content_length.map { move x => x.to_f64() }, b.content_length.map { move x => x.to_f64() }, asc)
+        "br" | "tbr" => cmp_opt_f64_desc(a.bitrate_bps.map { move x => x.to_f64() }, b.bitrate_bps.map { move x => x.to_f64() }, asc)
+        "abr" => {
+            let va: Option<f64> = if a.is_audio_only() { a.bitrate_bps.map { move x => x.to_f64() } } else { .None }
+            let vb: Option<f64> = if b.is_audio_only() { b.bitrate_bps.map { move x => x.to_f64() } } else { .None }
+            cmp_opt_f64_desc(va, vb, asc)
+        }
+        "vbr" => {
+            let va: Option<f64> = if a.is_video_only() { a.bitrate_bps.map { move x => x.to_f64() } } else { .None }
+            let vb: Option<f64> = if b.is_video_only() { b.bitrate_bps.map { move x => x.to_f64() } } else { .None }
+            cmp_opt_f64_desc(va, vb, asc)
+        }
+        "lang" => cmp_opt_str_desc(a.language.clone(), b.language.clone(), asc)
+        "proto" | "protocol" => cmp_opt_str_desc(.Some(if a.is_hls { "m3u8" } else { "https" }), .Some(if b.is_hls { "m3u8" } else { "https" }), asc)
+        "id" => cmp_opt_str_desc(.Some(a.format_id.clone()), .Some(b.format_id.clone()), asc)
+        _ => .Equal
+    }
+}
+
+/// Default best-first weak total ordering matching mediahub-rs `expression.rs`.
+priv fn default_compare(a: mh_types.MediaFormat, b: mh_types.MediaFormat) -> Ordering {
+    let c1 = cmp_opt_f64_desc(format_res(a), format_res(b), false)
+    if !(c1 is .Equal) { return c1 }
+
+    let c2 = cmp_opt_f64_desc(a.fps, b.fps, false)
+    if !(c2 is .Equal) { return c2 }
+
+    let c3 = vcodec_rank_expr(b).cmp(vcodec_rank_expr(a))
+    if !(c3 is .Equal) { return c3 }
+
+    let c4 = acodec_rank_expr(b).cmp(acodec_rank_expr(a))
+    if !(c4 is .Equal) { return c4 }
+
+    let c5 = (b.bitrate_bps ?? 0).cmp(a.bitrate_bps ?? 0)
+    if !(c5 is .Equal) { return c5 }
+
+    let c6 = (b.content_length ?? 0).cmp(a.content_length ?? 0)
+    if !(c6 is .Equal) { return c6 }
+
+    a.format_id.cmp(b.format_id)
+}
+
+priv fn compare_formats(a: mh_types.MediaFormat, b: mh_types.MediaFormat, sort_spec: [SortKeySpec]) -> Ordering {
+    for k in sort_spec {
+        let ord = cmp_by_key(k, a, b)
+        if !(ord is .Equal) { return ord }
+    }
+    default_compare(a, b)
+}
+
+priv fn evaluate_term(
+    term: SelectorTerm
+    formats: [mh_types.MediaFormat]
+    sort_spec: [SortKeySpec]
+    duration_secs: Option<u64>
+) -> Option<FormatSelection> {
+    let matches: Vec<mh_types.MediaFormat> = []
+    for f in formats {
+        let kind_ok = match term.kind {
+            .Best(scope) => scope_matches(scope, f)
+            .Worst(scope) => scope_matches(scope, f)
+            .All => true
+            .FormatId(id) => std.text.eq_ignore_ascii_case(f.format_id, id)
+        }
+        if !kind_ok { continue }
+        let filters_ok = true
+        for flt in term.filters {
+            if !filter_matches(flt, f, duration_secs) {
+                filters_ok = false
+                break
+            }
+        }
+        if filters_ok {
+            matches.push(f.clone())
+        }
+    }
+    if matches.is_empty() { return .None }
+    matches.sort_by { a, b => compare_formats(a, b, sort_spec) }
+    match term.kind {
+        .All => .Some(FormatSelection.Multiple { formats: matches })
+        .Best(_) | .FormatId(_) => .Some(FormatSelection.Single { format: matches[0].clone() })
+        .Worst(_) => .Some(FormatSelection.Single { format: matches[matches.len() - 1].clone() })
+    }
+}
+
+/// Evaluates a yt-dlp selector expression against `formats` with optional `-S` sorting.
+pub fn select_with_expression(
+    expr: str
+    formats: [mh_types.MediaFormat]
+    sort_spec: [SortKeySpec]
+    duration_secs: Option<u64>
+) -> FormatSelection fails { mh_types.PluginError } {
+    let alts = parse_selector_expression(expr)?
+    for alt in alts {
+        match alt {
+            .Single(term) => {
+                if evaluate_term(term, formats, sort_spec, duration_secs) is .Some(sel) {
+                    return sel
+                }
+            }
+            .Merge { video, audio } => {
+                if evaluate_term(video, formats, sort_spec, duration_secs) is .Some(.Single(vf)) {
+                    if evaluate_term(audio, formats, sort_spec, duration_secs) is .Some(.Single(af)) {
+                        return FormatSelection.Merge { video: vf, audio: af }
+                    }
+                }
+            }
+        }
+    }
+    fail mh_types.PluginError.Unavailable {
+        reason: "no format matched selector '$expr'"
+    }
+}

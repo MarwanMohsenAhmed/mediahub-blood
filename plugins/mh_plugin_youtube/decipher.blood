@@ -1,0 +1,45 @@
+/// `SignatureCipher` parser/builder seam (matches mediahub-rs default build without QuickJS).
+namespace mh_plugin_youtube
+
+@derive(Eq, Show)
+pub struct SignatureCipher {
+    pub s: str
+    pub sp: str
+    pub url: str
+}
+
+pub fn SignatureCipher.parse(raw: str) -> SignatureCipher fails { mh_types.PluginError } {
+    let s: Option<str> = .None
+    let sp: Option<str> = .None
+    let url: Option<str> = .None
+    for part in raw.split("&") {
+        let eq = part.find("=") catch { std.NotFound => continue }
+        let kv: view str = part[..eq]
+        let vv: view str = part[(eq + 1)..]
+        let k = mh_core.percent_decode(kv.to_owned(), true)
+        let v = mh_core.percent_decode(vv.to_owned(), true)
+        if k == "s" { s = .Some(v) }
+        else if k == "sp" { sp = .Some(v) }
+        else if k == "url" { url = .Some(v) }
+    }
+    let .Some(s_val) = s else {
+        fail mh_types.PluginError.Parse { context: "signatureCipher", message: "missing 's' parameter" }
+    }
+    let .Some(url_val) = url else {
+        fail mh_types.PluginError.Parse { context: "signatureCipher", message: "missing 'url' parameter" }
+    }
+    let parsed = mh_core.parse_url(url_val)?
+    mh_core.ensure_http_scheme(parsed, url_val)?
+    let sp_val = if sp is .Some(p) {
+        if p.trim().is_empty() { "signature" } else { p }
+    } else {
+        "signature"
+    }
+    SignatureCipher { s: s_val, sp: sp_val, url: url_val }
+}
+
+pub fn SignatureCipher.into_url(c: SignatureCipher, solved_sig: str) -> str fails { mh_types.PluginError } {
+    let parsed = mh_core.parse_url(c.url)?
+    mh_core.ensure_http_scheme(parsed, c.url)?
+    mh_core.append_query_param(c.url, c.sp, solved_sig)
+}

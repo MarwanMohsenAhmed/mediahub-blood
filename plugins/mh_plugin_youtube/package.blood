@@ -1,0 +1,12 @@
+/// YouTube InnerTube extractor plugin for MediaHub (Blood rewrite of mh-plugin-youtube).
+/// Supports hot-updatable 2026 JS-less client matrix, hl/gl locale, PO-token providers,
+/// parallel /next chapters & likes, ~155-language tlang subtitles, HLS expansion,
+/// protobuf-encoded search filters & pagination, and channel/playlist browsing.
+Package {
+    name: "mh_plugin_youtube"
+    caps: [.Clock, .Fs]
+    deps: [
+        Dep { name: "mh_types", caps: [] }
+        Dep { name: "mh_core", caps: [] }
+    ]
+}

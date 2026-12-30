@@ -1,0 +1,36 @@
+/// Unit tests for mh_plugin_youtube (video IDs, search protobuf encoding, playability precedence).
+namespace mh_plugin_youtube
+
+test "parse_video_id accepts watch, shorts, youtu.be, and dash-leading IDs" {
+    assert parse_video_id("dQw4w9WgXcQ")? == "dQw4w9WgXcQ"
+    assert parse_video_id("-H0R6mmfA80")? == "-H0R6mmfA80"
+    assert parse_video_id("https://youtu.be/dQw4w9WgXcQ?t=10")? == "dQw4w9WgXcQ"
+    assert parse_video_id("https://www.youtube.com/shorts/abcdefghijk")? == "abcdefghijk"
+    assert (try parse_video_id("https://www.youtube.com/watch?v=short")).is_err()
+}
+
+test "encode_search_params matches known YouTube protobuf values" {
+    assert encode_search_params(mh_types.SearchQueryOptions {}).is_none()
+    assert encode_search_params(mh_types.SearchQueryOptions { sort: .Some("date") }) == .Some("CAI%3D")
+    assert encode_search_params(mh_types.SearchQueryOptions { sort: .Some("views") }) == .Some("CAM%3D")
+    assert encode_search_params(mh_types.SearchQueryOptions { sort: .Some("rating") }) == .Some("CAE%3D")
+    assert encode_search_params(mh_types.SearchQueryOptions { kind: .Some("video") }) == .Some("EgIQAQ%3D%3D")
+    assert encode_search_params(mh_types.SearchQueryOptions { upload_date: .Some("today") }) == .Some("EgIIAg%3D%3D")
+    assert encode_search_params(mh_types.SearchQueryOptions { duration: .Some("short") }) == .Some("EgIYAQ%3D%3D")
+    assert encode_search_params(mh_types.SearchQueryOptions { features: ["hd"] }) == .Some("EgIgAQ%3D%3D")
+}
+
+test "po_token content binding follows bgutil protocol" {
+    assert content_binding(.Player, "vid1", .Some("vis1")) == "vid1"
+    assert content_binding(.Gvs, "vid1", .Some("vis1")) == "vis1"
+    assert content_binding(.Gvs, "vid1", .None) == "vid1"
+    assert validate_po_token_url("http://127.0.0.1:4416/get_pot")
+    assert !validate_po_token_url("http://evil.example.com/get_pot")
+    assert !validate_po_token_url("http://localhost.evil.com/get_pot")
+}
+
+test "playability error precedence promotes age gate above bot check" {
+    let json_val = parse_json_value(r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm your age"}}"#)?
+    let err = (try classify_playability(json_val, visionos_client())).err()
+    assert err is .Some(.AgeRestricted(_))
+}

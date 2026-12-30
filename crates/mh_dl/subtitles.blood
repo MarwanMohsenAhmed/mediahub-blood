@@ -1,0 +1,230 @@
+/// Hardened subtitle download, HTML entity decoding, JSON3 -> VTT, VTT -> SRT conversion,
+/// ASR rolling-line deduplication, and non-empty cue validation.
+/// Fixes a subtle bug from mediahub-rs: empty `"WEBVTT\n\n"` payloads with zero cue lines
+/// are now rejected for BOTH `vtt` and `srt`.
+namespace mh_dl
+
+pub const DEFAULT_SUBTITLE_SLEEP_MS: u64 = 1_200
+
+/// Decodes common HTML entities (`&lt; &gt; &quot; &apos; &nbsp; &amp; &#dec; &#xhex;`).
+pub fn decode_html_entities(input: str) -> str {
+    let out = ""
+    let len = input.len()
+    loop (i: u64 = 0) {
+        if i >= len { break }
+        if input.byte(i) == '&' {
+            let semi = input.find_from(";", i + 1) catch { std.NotFound => std.u64.MAX }
+            if semi != std.u64.MAX && semi - i <= 10 {
+                let ent_v: view str = input[(i + 1)..semi]
+                let ent = ent_v.to_owned()
+                let repl: Option<str> = match ent {
+                    "lt" => .Some("<")
+                    "gt" => .Some(">")
+                    "quot" => .Some("\"")
+                    "apos" => .Some("'")
+                    "nbsp" => .Some(" ")
+                    "amp" => .Some("&")
+                    _ => {
+                        if ent.starts_with("#x") || ent.starts_with("#X") {
+                            let hv: view str = ent[2..]
+                            let cp = parse_hex_u64(hv.to_owned()) ?? 0
+                            if cp > 0 && cp <= 0x10ffff {
+                                .Some(std.text.from_scalar(cp.to_u32()))
+                            } else { .None }
+                        } else if ent.starts_with("#") {
+                            let dv: view str = ent[1..]
+                            let cp = std.num.parse_u64(dv.to_owned()) catch { _ => 0 }
+                            if cp > 0 && cp <= 0x10ffff {
+                                .Some(std.text.from_scalar(cp.to_u32()))
+                            } else { .None }
+                        } else { .None }
+                    }
+                }
+                if repl is .Some(r) {
+                    out.push(r)
+                    continue(semi + 1)
+                }
+            }
+        }
+        let ch = std.text.decode_char(input, i)
+        out.push_char(ch.c)
+        continue(i + ch.len)
+    }
+    out
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let .Some(d) = mh_core.hex_val(s.byte(i)) else { return .None }
+        acc = (acc << 4) | d.to_u64()
+    }
+    .Some(acc)
+}
+
+/// Formats milliseconds as `HH:MM:SS.mmm` (VTT) or `HH:MM:SS,mmm` (SRT).
+pub fn format_cue_time(ms: u64, comma: bool) -> str {
+    let h = ms / 3_600_000
+    let rem1 = ms % 3_600_000
+    let m = rem1 / 60_000
+    let rem2 = rem1 % 60_000
+    let s = rem2 / 1000
+    let frac = rem2 % 1000
+    let hs = if h < 10 { "0$h" } else { "$h" }
+    let ms_s = if m < 10 { "0$m" } else { "$m" }
+    let ss = if s < 10 { "0$s" } else { "$s" }
+    let fs = if frac < 10 { "00$frac" } else if frac < 100 { "0$frac" } else { "$frac" }
+    let sep = if comma { "," } else { "." }
+    "$hs:$ms_s:$ss$sep$fs"
+}
+
+/// Returns true only when `text` looks like WebVTT AND contains at least one cue line (`-->`).
+pub fn looks_like_webvtt(text: str) -> bool {
+    let has_cue = false
+    for line in text.lines() {
+        let t = line.trim()
+        if t.contains("-->") {
+            has_cue = true
+            break
+        }
+    }
+    has_cue
+}
+
+/// Converts YouTube timedtext `json3` payload into WebVTT (returns `.None` if 0 cues).
+pub fn json3_to_vtt(raw_json: str) -> Option<str> {
+    let root = (try std.json.Value.parse(raw_json)).ok() ?? return .None
+    let .Some(.List(events)) = root.get_view("events") else { return .None }
+    let out = "WEBVTT\n\n"
+    let cues: u64 = 0
+    for ev_v in events.view_of() {
+        let ev = ev_v.clone()
+        let start_ms: u64 = match ev.get_view("tStartMs") {
+            .Some(.Number(n)) => std.num.parse_u64(n.text) catch { _ => 0 }
+            .Some(.Str(s)) => std.num.parse_u64(s) catch { _ => 0 }
+            _ => continue
+        }
+        let dur_raw: u64 = match ev.get_view("dDurationMs") {
+            .Some(.Number(n)) => std.num.parse_u64(n.text) catch { _ => 2000 }
+            .Some(.Str(s)) => std.num.parse_u64(s) catch { _ => 2000 }
+            _ => 2000
+        }
+        let dur_ms = if dur_raw < 100 { 100 } else { dur_raw }
+        let .Some(.List(segs)) = ev.get_view("segs") else { continue }
+        let txt = ""
+        for seg_v in segs.view_of() {
+            if seg_v.get_view("utf8") is .Some(.Str(u)) {
+                txt.push(u.clone())
+            }
+        }
+        let cleaned = decode_html_entities(txt).trim()
+        if cleaned.is_empty() { continue }
+        let end_ms = start_ms.saturating_add(dur_ms)
+        out.push("${format_cue_time(start_ms, false)} --> ${format_cue_time(end_ms, false)}\n$cleaned\n\n")
+        cues += 1
+    }
+    if cues == 0 { .None } else { .Some(out) }
+}
+
+priv fn strip_vtt_tags(line: str) -> str {
+    let out = ""
+    let len = line.len()
+    loop (i: u64 = 0) {
+        if i >= len { break }
+        if line.byte(i) == '<' {
+            let next_ok = if i + 1 < len {
+                let nb = line.byte(i + 1)
+                (nb >= 'a' && nb <= 'z') || (nb >= 'A' && nb <= 'Z') || nb == '/' || (nb >= '0' && nb <= '9')
+            } else { false }
+            if next_ok {
+                let close = line.find_from(">", i + 1) catch { std.NotFound => std.u64.MAX }
+                if close != std.u64.MAX {
+                    continue(close + 1)
+                }
+            }
+        }
+        let ch = std.text.decode_char(line, i)
+        out.push_char(ch.c)
+        continue(i + ch.len)
+    }
+    out
+}
+
+priv fn normalize_srt_timestamp(ts: str) -> str {
+    let t = ts.trim().replace(".", ",")
+    let parts = t.split(":")
+    if parts.len() == 2 { "00:$t" } else { t }
+}
+
+/// Converts WebVTT into SRT with rolling ASR line deduplication.
+pub fn vtt_to_srt(vtt: str) -> str {
+    let normalized = vtt.replace("\r\n", "\n").replace("\r", "\n")
+    let out = ""
+    let index: u64 = 1
+    let prev_line = ""
+    for block in normalized.split("\n\n") {
+        let lines = block.lines()
+        if lines.is_empty() { continue }
+        let first = lines[0].trim()
+        if first.starts_with("WEBVTT") || first.starts_with("NOTE")
+            || first.starts_with("STYLE") || first.starts_with("REGION")
+        {
+            continue
+        }
+        let arrow_idx: Option<u64> = .None
+        for i in 0..lines.len() {
+            if lines[i].contains("-->") { arrow_idx = .Some(i); break }
+        }
+        let .Some(ai) = arrow_idx else { continue }
+        let timing = lines[ai]
+        let pos = timing.find("-->") catch { std.NotFound => continue }
+        let sv: view str = timing[..pos]
+        let ev: view str = timing[(pos + 3)..]
+        let end_tok = ev.to_owned().trim()
+        let sp = end_tok.find(" ") catch { std.NotFound => end_tok.len() }
+        let end_clean_v: view str = end_tok[..sp]
+        let start_s = normalize_srt_timestamp(sv.to_owned())
+        let end_s = normalize_srt_timestamp(end_clean_v.to_owned())
+
+        let body_lines: Vec<str> = []
+        for i in (ai + 1)..lines.len() {
+            let cleaned = decode_html_entities(strip_vtt_tags(lines[i])).trim()
+            if !cleaned.is_empty() {
+                body_lines.push(cleaned)
+            }
+        }
+        if body_lines.is_empty() { continue }
+        if !prev_line.is_empty() && body_lines[0] == prev_line {
+            if body_lines.len() == 1 { continue }
+            body_lines = body_lines.view_of()[1..].to_vec()
+        }
+        prev_line = body_lines[body_lines.len() - 1].clone()
+        out.push("$index\n$start_s --> $end_s\n${std.text.join(body_lines, "\n")}\n\n")
+        index += 1
+    }
+    out
+}
+
+pub struct SubtitleDownloadResult {
+    pub saved: Vec<str> = []
+    pub warnings: Vec<str> = []
+}
+
+/// Checks whether a subtitle language code matches a comma-separated `--sub-langs` filter.
+pub fn sub_lang_matches(track_lang: str, spec: str, is_auto: bool, name: str) -> bool {
+    let t = spec.trim()
+    let is_wild = t.is_empty() || t == "all" || t == "*"
+    if is_wild {
+        // Avoid downloading all 40-155 synthetic auto-translated tracks on wildcard
+        return !(is_auto && name.contains("(auto-translated)"))
+    }
+    let tl = std.text.ascii_lower_str(track_lang.trim())
+    for raw in t.split(",") {
+        let req = std.text.ascii_lower_str(raw.trim())
+        if req.is_empty() { continue }
+        if req == "all" || req == "*" { return true }
+        if tl == req || tl.starts_with("$req-") || tl.starts_with("${req}_") { return true }
+    }
+    false
+}

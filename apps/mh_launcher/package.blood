@@ -1,0 +1,9 @@
+/// MediaHub launcher (`mediahub-app.toml` scanner & hardened process launcher).
+Package {
+    name: "mh_launcher"
+    entry: "mh_launcher.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "mh_types", caps: [] }
+    ]
+}

@@ -1,0 +1,278 @@
+/// InnerTube client profiles, locale config (`hl`/`gl`), 2026 JS-less matrix,
+/// and hot-updatable remote/local `ClientMatrix`.
+namespace mh_plugin_youtube
+
+pub const INNERTUBE_BASE: str = "https://www.youtube.com/youtubei/v1"
+pub const DEFAULT_CLIENT_MATRIX_URL: str = "https://raw.githubusercontent.com/MarwanMohsenAhmed/mediahub-rs/main/clients_matrix.json"
+pub const CLIENT_MATRIX_FILENAME: str = "yt_clients_matrix.json"
+pub const CLIENT_MATRIX_SCHEMA_VERSION: u32 = 1
+pub const MAX_MATRIX_CLIENTS: u64 = 16
+
+/// InnerTube UI language (`hl`) and optional country code (`gl`).
+@derive(Eq, Show)
+pub struct LocaleConfig {
+    pub hl: str = "en"
+    pub gl: Option<str> = .None
+}
+
+pub fn LocaleConfig.default() -> LocaleConfig {
+    LocaleConfig { hl: "en", gl: .None }
+}
+
+pub fn LocaleConfig.new(hl: Option<str>, gl: Option<str>) -> LocaleConfig {
+    let norm_hl = if hl is .Some(raw) {
+        let t = raw.trim()
+        if t.is_empty() { "en" } else { t }
+    } else {
+        "en"
+    }
+    let norm_gl: Option<str> = if gl is .Some(raw) {
+        let t = raw.trim()
+        if t.is_empty() { .None } else { .Some(std.text.ascii_upper_str(t)) }
+    } else {
+        .None
+    }
+    LocaleConfig { hl: norm_hl, gl: norm_gl }
+}
+
+pub fn LocaleConfig.accept_language_header(loc: LocaleConfig) -> str {
+    let hl = loc.hl.trim()
+    if std.text.eq_ignore_ascii_case(hl, "en") {
+        return "en-US,en;q=0.9"
+    }
+    let sep = hl.find("-") catch {
+        std.NotFound => hl.find("_") catch { std.NotFound => hl.len() }
+    }
+    let bv: view str = hl[..sep]
+    let base = bv.to_owned()
+    if loc.gl is .Some(gl) {
+        if !gl.is_empty() && !hl.contains("-") && !hl.contains("_") {
+            return "$base-$gl,$base;q=0.9,en;q=0.8"
+        }
+    }
+    if std.text.eq_ignore_ascii_case(base, hl) {
+        "$hl,en;q=0.9"
+    } else {
+        "$hl,$base;q=0.9,en;q=0.8"
+    }
+}
+
+/// Configuration for a single InnerTube client profile.
+@derive(std.Json, Eq, Show)
+pub struct InnerTubeClient {
+    pub name: str
+    pub version: str
+    pub header_id: str
+    pub user_agent: str
+    pub device_make: Option<str> = .None
+    pub device_model: Option<str> = .None
+    pub os_name: Option<str> = .None
+    pub os_version: Option<str> = .None
+    pub android_sdk_version: Option<u32> = .None
+    pub send_web_headers: bool = false
+    pub supports_cookies: bool = false
+}
+
+pub fn visionos_client() -> InnerTubeClient {
+    InnerTubeClient {
+        name: "VISIONOS"
+        version: "1.02"
+        header_id: "101"
+        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+        device_make: .Some("Apple")
+        device_model: .Some("RealityDevice17,1")
+        os_name: .Some("visionOS")
+        os_version: .Some("26.5.23O471")
+        send_web_headers: false
+        supports_cookies: false
+    }
+}
+
+pub fn ios_producer_client() -> InnerTubeClient {
+    InnerTubeClient {
+        name: "IOS_PRODUCER"
+        version: "0.147.945"
+        header_id: "92"
+        user_agent: "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+        device_make: .Some("Apple")
+        device_model: .Some("iPhone16,2")
+        os_name: .Some("iPhone")
+        os_version: .Some("18.3.2.22D82")
+        send_web_headers: false
+        supports_cookies: false
+    }
+}
+
+pub fn tv_samsung_client() -> InnerTubeClient {
+    InnerTubeClient {
+        name: "TVHTML5"
+        version: "5.20260707"
+        header_id: "7"
+        user_agent: "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1"
+        device_make: .Some("Samsung")
+        device_model: .Some("UKS9800")
+        os_name: .Some("Tizen")
+        os_version: .Some("2.4.0")
+        send_web_headers: true
+        supports_cookies: true
+    }
+}
+
+pub fn web_client() -> InnerTubeClient {
+    InnerTubeClient {
+        name: "WEB"
+        version: "2.20260708.00.00"
+        header_id: "1"
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        os_name: .Some("Windows")
+        os_version: .Some("10.0")
+        send_web_headers: true
+        supports_cookies: true
+    }
+}
+
+/// Hot-updatable InnerTube client fallback matrix.
+@derive(std.Json, Eq, Show)
+pub struct ClientMatrix {
+    pub schema_version: u32 = CLIENT_MATRIX_SCHEMA_VERSION
+    pub updated_at: Option<str> = .None
+    pub player_clients: Vec<InnerTubeClient> = []
+    pub progressive_probe_clients: Vec<InnerTubeClient> = []
+}
+
+pub fn ClientMatrix.builtin() -> ClientMatrix {
+    ClientMatrix {
+        schema_version: CLIENT_MATRIX_SCHEMA_VERSION
+        updated_at: .None
+        player_clients: [visionos_client(), ios_producer_client(), tv_samsung_client(), web_client()]
+        progressive_probe_clients: [ios_producer_client(), tv_samsung_client(), web_client()]
+    }
+}
+
+priv fn validate_client(c: InnerTubeClient, section: str, idx: u64) fails { mh_types.PluginError } {
+    if c.name.trim().is_empty() || c.version.trim().is_empty()
+        || c.header_id.trim().is_empty() || c.user_agent.trim().is_empty()
+    {
+        fail mh_types.PluginError.Parse {
+            context: "youtube client matrix"
+            message: "$section[$idx] must specify non-empty name, version, header_id, and user_agent"
+        }
+    }
+}
+
+pub fn ClientMatrix.validate(m: ClientMatrix) fails { mh_types.PluginError } {
+    if m.schema_version != CLIENT_MATRIX_SCHEMA_VERSION {
+        fail mh_types.PluginError.Parse {
+            context: "youtube client matrix"
+            message: "unsupported schema_version ${m.schema_version} (expected $CLIENT_MATRIX_SCHEMA_VERSION)"
+        }
+    }
+    if m.player_clients.is_empty() {
+        fail mh_types.PluginError.Parse {
+            context: "youtube client matrix"
+            message: "player_clients must contain at least one profile"
+        }
+    }
+    if m.player_clients.len() > MAX_MATRIX_CLIENTS || m.progressive_probe_clients.len() > MAX_MATRIX_CLIENTS {
+        fail mh_types.PluginError.Parse {
+            context: "youtube client matrix"
+            message: "client list exceeds maximum of $MAX_MATRIX_CLIENTS profiles"
+        }
+    }
+    for i in 0..m.player_clients.len() {
+        validate_client(m.player_clients[i], "player_clients", i)?
+    }
+    for i in 0..m.progressive_probe_clients.len() {
+        validate_client(m.progressive_probe_clients[i], "progressive_probe_clients", i)?
+    }
+}
+
+pub fn ClientMatrix.parse_and_validate(raw: str) -> ClientMatrix fails { mh_types.PluginError } {
+    let cleaned = raw.trim()
+    let m = std.json.decode<ClientMatrix>(cleaned) catch {
+        e => fail mh_types.PluginError.Parse { context: "youtube client matrix", message: "$e" }
+    }
+    m.validate()?
+    if m.progressive_probe_clients.is_empty() {
+        if m.player_clients.len() > 1 {
+            m.progressive_probe_clients = m.player_clients.view_of()[1..].to_vec()
+        } else {
+            m.progressive_probe_clients = m.player_clients.clone()
+        }
+    }
+    m
+}
+
+pub fn ClientMatrix.load_from_cache_or_builtin(cache_dir: str) -> ClientMatrix needs { std.sys.Fs } {
+    let path = std.path.join(cache_dir, CLIENT_MATRIX_FILENAME)
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return ClientMatrix.builtin()
+    }
+    let raw = std.sys.Fs.read_text(path) ?? ""
+    if raw.is_empty() { return ClientMatrix.builtin() }
+    ClientMatrix.parse_and_validate(raw) catch { _ => ClientMatrix.builtin() }
+}
+
+pub fn ClientMatrix.summary_names(m: ClientMatrix) -> str {
+    let names: Vec<str> = []
+    for c in m.player_clients {
+        names.push(c.name.clone())
+    }
+    std.text.join(names, ", ")
+}
+
+/// Builds the InnerTube `context` JSON object string for `client`.
+pub fn InnerTubeClient.build_context_json(
+    client: InnerTubeClient
+    visitor_data: Option<str>
+    locale: LocaleConfig
+) -> str {
+    let fields: Vec<str> = []
+    fields.push("\"clientName\":${json_quote(client.name)}")
+    fields.push("\"clientVersion\":${json_quote(client.version)}")
+    fields.push("\"hl\":${json_quote(locale.hl)}")
+    if locale.gl is .Some(gl) {
+        if !gl.is_empty() {
+            fields.push("\"gl\":${json_quote(gl)}")
+        }
+    }
+    if visitor_data is .Some(vd) {
+        if !vd.is_empty() {
+            fields.push("\"visitorData\":${json_quote(vd)}")
+        }
+    }
+    if client.device_make is .Some(v) { fields.push("\"deviceMake\":${json_quote(v)}") }
+    if client.device_model is .Some(v) { fields.push("\"deviceModel\":${json_quote(v)}") }
+    if client.os_name is .Some(v) { fields.push("\"osName\":${json_quote(v)}") }
+    if client.os_version is .Some(v) { fields.push("\"osVersion\":${json_quote(v)}") }
+    if client.android_sdk_version is .Some(v) { fields.push("\"androidSdkVersion\":$v") }
+    "{\"client\":{${std.text.join(fields, ",")}}}"
+}
+
+/// Constructs a client-coherent InnerTube POST request (enforcing cookie isolation).
+pub fn InnerTubeClient.post_request(
+    client: InnerTubeClient
+    endpoint: str
+    json_payload: str
+    visitor_data: Option<str>
+    locale: LocaleConfig
+) -> mh_types.HttpRequest {
+    let url = "$INNERTUBE_BASE/$endpoint?prettyPrint=false"
+    let req = mh_types.HttpRequest.post_json(url, json_payload)
+        .with_cookies(client.supports_cookies)
+        .with_header("user-agent", client.user_agent)
+        .with_header("x-youtube-client-name", client.header_id)
+        .with_header("x-youtube-client-version", client.version)
+        .with_header("accept-language", locale.accept_language_header())
+    if client.send_web_headers {
+        req = req
+            .with_header("origin", "https://www.youtube.com")
+            .with_header("referer", "https://www.youtube.com/")
+    }
+    if visitor_data is .Some(vd) {
+        if !vd.is_empty() {
+            req = req.with_header("x-goog-visitor-id", vd)
+        }
+    }
+    req
+}

@@ -1,0 +1,9 @@
+/// Core plugin routing, URL normalization, RFC 8216 M3U8 parser,
+/// preset format selector, and yt-dlp `-f`/`-S` expression engine.
+Package {
+    name: "mh_core"
+    caps: []
+    deps: [
+        Dep { name: "mh_types", caps: [] }
+    ]
+}

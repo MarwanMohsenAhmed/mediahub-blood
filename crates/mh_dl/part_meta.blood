@@ -1,0 +1,209 @@
+/// Content-keyed `.part.meta` v1/v2/v3 resume sidecar parser, serializer, and matcher.
+/// Fixes a subtle bug from mediahub-rs: trims `resume_key` in both `serialize` and `parse`.
+namespace mh_dl
+
+@derive(Eq, Show)
+pub struct PartMeta {
+    pub total_len: u64
+    pub chunk_size: u64
+    pub resume_key: Option<str> = .None
+    pub legacy_fingerprint: Option<str> = .None
+    pub completed: Vec<bool> = []
+}
+
+pub fn div_ceil_u64(a: u64, b: u64) -> u64 {
+    if b == 0 { return 0 }
+    if a == 0 { return 0 }
+    ((a - 1) / b) + 1
+}
+
+/// Creates a fresh `PartMeta` with all chunks marked incomplete.
+pub fn PartMeta.new(total_len: u64, chunk_size: u64, resume_key: Option<str>) -> PartMeta {
+    let cs = if chunk_size == 0 { 1024 * 1024 } else { chunk_size }
+    let count = div_ceil_u64(total_len, cs)
+    let clean_key: Option<str> = if resume_key is .Some(k) {
+        let cleaned = k.replace("\r", " ").replace("\n", " ").trim()
+        if cleaned.is_empty() { .None } else { .Some(cleaned) }
+    } else {
+        .None
+    }
+    PartMeta {
+        total_len
+        chunk_size: cs
+        resume_key: clean_key
+        legacy_fingerprint: .None
+        completed: Vec.filled(count, false)
+    }
+}
+
+pub fn PartMeta.completed_bytes(m: PartMeta) -> u64 {
+    let acc: u64 = 0
+    let count = m.completed.len()
+    for i in 0..count {
+        if m.completed[i] {
+            let start = i * m.chunk_size
+            let end_excl = start + m.chunk_size
+            if end_excl > m.total_len { end_excl = m.total_len }
+            if end_excl > start { acc += end_excl - start }
+        }
+    }
+    acc
+}
+
+pub fn PartMeta.matches_resume(m: PartMeta, total_len: u64, current_key: Option<str>) -> bool {
+    if m.total_len != total_len { return false }
+    match (m.resume_key, current_key) {
+        (.Some(saved), .Some(cur)) => saved.trim() == cur.replace("\r", " ").replace("\n", " ").trim()
+        (.Some(_), .None) => true
+        (.None, .None) => true
+        (.None, .Some(_)) => m.legacy_fingerprint.is_none()
+    }
+}
+
+pub fn PartMeta.serialize(m: PartMeta) -> str {
+    let bits = std.bytes.Bytes.with_capacity(m.completed.len())
+    for done in m.completed {
+        bits.push_byte(if done { '1' } else { '0' })
+    }
+    let bit_str = bits.to_str() ?? ""
+    if m.resume_key is .Some(rk) {
+        let clean = rk.replace("\r", " ").replace("\n", " ").trim()
+        "v3\n${m.total_len}\n${m.chunk_size}\n$clean\n$bit_str\n"
+    } else {
+        "v1\n${m.total_len}\n${m.chunk_size}\n$bit_str\n"
+    }
+}
+
+priv fn parse_bits(raw: str, total_len: u64, chunk_size: u64) -> Option<Vec<bool>> {
+    if chunk_size == 0 { return .None }
+    let expected = div_ceil_u64(total_len, chunk_size)
+    if raw.len() != expected { return .None }
+    let out: Vec<bool> = []
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '1' { out.push(true) }
+        else if b == '0' { out.push(false) }
+        else { return .None }
+    }
+    .Some(out)
+}
+
+pub fn PartMeta.parse(raw: str) -> Option<PartMeta> {
+    let lines = raw.lines()
+    if lines.is_empty() { return .None }
+    let ver = lines[0].trim()
+    if ver == "v3" && lines.len() >= 5 {
+        let total_len = std.num.parse_u64(lines[1].trim()) catch { _ => return .None }
+        let chunk_size = std.num.parse_u64(lines[2].trim()) catch { _ => return .None }
+        let key = lines[3].trim()
+        if key.is_empty() { return .None }
+        let .Some(bits) = parse_bits(lines[4].trim(), total_len, chunk_size) else { return .None }
+        return .Some(PartMeta {
+            total_len
+            chunk_size
+            resume_key: .Some(key)
+            legacy_fingerprint: .None
+            completed: bits
+        })
+    }
+    if ver == "v2" && lines.len() >= 5 {
+        let total_len = std.num.parse_u64(lines[1].trim()) catch { _ => return .None }
+        let chunk_size = std.num.parse_u64(lines[2].trim()) catch { _ => return .None }
+        let fp = lines[3].trim()
+        let .Some(bits) = parse_bits(lines[4].trim(), total_len, chunk_size) else { return .None }
+        return .Some(PartMeta {
+            total_len
+            chunk_size
+            resume_key: .None
+            legacy_fingerprint: if fp.is_empty() { .None } else { .Some(fp) }
+            completed: bits
+        })
+    }
+    if ver == "v1" && lines.len() >= 4 {
+        let total_len = std.num.parse_u64(lines[1].trim()) catch { _ => return .None }
+        let chunk_size = std.num.parse_u64(lines[2].trim()) catch { _ => return .None }
+        let .Some(bits) = parse_bits(lines[3].trim(), total_len, chunk_size) else { return .None }
+        return .Some(PartMeta {
+            total_len
+            chunk_size
+            resume_key: .None
+            legacy_fingerprint: .None
+            completed: bits
+        })
+    }
+    .None
+}
+
+/// Chooses dynamic chunk size based on total byte length (matching mediahub-rs).
+pub fn choose_dynamic_chunk_size(total_len: u64, configured: u64) -> u64 {
+    let default_chunk: u64 = 1024 * 1024
+    let base: u64 = if configured == default_chunk {
+        if total_len <= 4 * 1024 * 1024 { 256 * 1024 }
+        else if total_len <= 64 * 1024 * 1024 { 1024 * 1024 }
+        else if total_len <= 256 * 1024 * 1024 { 2 * 1024 * 1024 }
+        else { 4 * 1024 * 1024 }
+    } else {
+        configured
+    }
+    let min_chunk: u64 = if total_len < 64 * 1024 { total_len } else { 64 * 1024 }
+    let c = if base > total_len { total_len } else { base }
+    if c < min_chunk { min_chunk } else { c }
+}
+
+/// Strictly validates HTTP 206 `Content-Range: bytes <start>-<end>/<total|*>`.
+pub fn validate_content_range(
+    header: str
+    expected_start: u64
+    expected_end: u64
+    expected_total: u64
+) -> bool {
+    let t = header.trim()
+    if !t.starts_with("bytes ") { return false }
+    let rest_v: view str = t[6..]
+    let rest = rest_v.to_owned().trim()
+    let slash = rest.find("/") catch { std.NotFound => return false }
+    let range_v: view str = rest[..slash]
+    let range_s = range_v.to_owned().trim()
+    let total_v: view str = rest[(slash + 1)..]
+    let total_s = total_v.to_owned().trim()
+    let dash = range_s.find("-") catch { std.NotFound => return false }
+    let sv: view str = range_s[..dash]
+    let s_trim = sv.to_owned().trim()
+    let ev: view str = range_s[(dash + 1)..]
+    let e_trim = ev.to_owned().trim()
+    let got_start = std.num.parse_u64(s_trim) catch { _ => return false }
+    let got_end = std.num.parse_u64(e_trim) catch { _ => return false }
+    if got_start != expected_start || got_end != expected_end { return false }
+    if total_s != "*" {
+        let got_total = std.num.parse_u64(total_s) catch { _ => return false }
+        if expected_total > 0 && got_total != expected_total { return false }
+    }
+    true
+}
+
+/// Validates HTTP 206 `Content-Range` for single-stream append resume.
+pub fn validate_single_stream_content_range(header: str, existing_len: u64, total_hint: u64) -> bool {
+    let t = header.trim()
+    if !t.starts_with("bytes ") { return false }
+    let rest_v: view str = t[6..]
+    let rest = rest_v.to_owned().trim()
+    let slash = rest.find("/") catch { std.NotFound => return false }
+    let range_v: view str = rest[..slash]
+    let range_s = range_v.to_owned().trim()
+    let total_v: view str = rest[(slash + 1)..]
+    let total_s = total_v.to_owned().trim()
+    let dash = range_s.find("-") catch { std.NotFound => return false }
+    let sv: view str = range_s[..dash]
+    let s_trim = sv.to_owned().trim()
+    let ev: view str = range_s[(dash + 1)..]
+    let e_trim = ev.to_owned().trim()
+    let got_start = std.num.parse_u64(s_trim) catch { _ => return false }
+    let got_end = std.num.parse_u64(e_trim) catch { _ => return false }
+    if got_start != existing_len || got_end < got_start { return false }
+    if total_s != "*" {
+        let got_total = std.num.parse_u64(total_s) catch { _ => return false }
+        if got_end >= got_total { return false }
+        if total_hint > 0 && got_total != total_hint { return false }
+    }
+    true
+}

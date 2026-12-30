@@ -1,0 +1,14 @@
+/// Bounded disk key-value cache with per-entry TTL expiration, 16-byte header
+/// scanning, atomic writes, and oldest-mtime eviction.
+///
+/// Binary layout:
+///   [0..8]  big-endian u64 high bits of Unix expiration ms (0 in 2026)
+///   [8..16] big-endian u64 low bits of Unix expiration ms
+///   [16..]  raw payload bytes
+Package {
+    name: "mh_cache"
+    caps: [.Clock, .Fs]
+    deps: [
+        Dep { name: "mh_types", caps: [] }
+    ]
+}

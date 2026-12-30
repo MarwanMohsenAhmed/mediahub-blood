@@ -1,0 +1,821 @@
+/// Pure-Blood non-fragmented + fragmented DASH MP4/fMP4 (`moof`/`trun`) faststart copy-merger.
+/// Outputs `ftyp` + `moov` + `mdat` with zero ffmpeg dependency.
+/// Fixes a subtle bug from mediahub-rs: walks real child box headers inside `stsd` sample entries
+/// instead of raw 4-byte window scanning (eliminating false-positive encryption fallbacks).
+namespace mh_mux
+
+const MAX_MOOV_BYTES: u64 = 64 * 1024 * 1024
+const MAX_MOOF_TOTAL_BYTES: u64 = 128 * 1024 * 1024
+const MAX_SAMPLES: u64 = 5_000_000
+const OUTPUT_MOVIE_TIMESCALE: u64 = 1_000
+
+const BOX_FTYP: [u8; 4] = b"ftyp"
+const BOX_MOOV: [u8; 4] = b"moov"
+const BOX_MOOF: [u8; 4] = b"moof"
+const BOX_MVHD: [u8; 4] = b"mvhd"
+const BOX_MVEX: [u8; 4] = b"mvex"
+const BOX_TREX: [u8; 4] = b"trex"
+const BOX_TRAK: [u8; 4] = b"trak"
+const BOX_TKHD: [u8; 4] = b"tkhd"
+const BOX_MDIA: [u8; 4] = b"mdia"
+const BOX_MDHD: [u8; 4] = b"mdhd"
+const BOX_HDLR: [u8; 4] = b"hdlr"
+const BOX_MINF: [u8; 4] = b"minf"
+const BOX_STBL: [u8; 4] = b"stbl"
+const BOX_STSD: [u8; 4] = b"stsd"
+const BOX_STTS: [u8; 4] = b"stts"
+const BOX_CTTS: [u8; 4] = b"ctts"
+const BOX_STSS: [u8; 4] = b"stss"
+const BOX_STSC: [u8; 4] = b"stsc"
+const BOX_STSZ: [u8; 4] = b"stsz"
+const BOX_STZ2: [u8; 4] = b"stz2"
+const BOX_STCO: [u8; 4] = b"stco"
+const BOX_CO64: [u8; 4] = b"co64"
+const BOX_TRAF: [u8; 4] = b"traf"
+const BOX_TFHD: [u8; 4] = b"tfhd"
+const BOX_TRUN: [u8; 4] = b"trun"
+const BOX_ENCV: [u8; 4] = b"encv"
+const BOX_ENCA: [u8; 4] = b"enca"
+const BOX_SINF: [u8; 4] = b"sinf"
+const BOX_SENC: [u8; 4] = b"senc"
+const BOX_SAIZ: [u8; 4] = b"saiz"
+const BOX_SAIO: [u8; 4] = b"saio"
+const BOX_VIDE: [u8; 4] = b"vide"
+const BOX_SOUN: [u8; 4] = b"soun"
+
+priv struct BoxSpan {
+    tag: [u8; 4]
+    box_start: u64
+    payload_start: u64
+    end_pos: u64
+}
+
+priv fn read_box_at(data: [u8], pos: u64, limit: u64) -> BoxSpan fails { MuxError } {
+    if pos + 8 > limit { fail MuxError.Malformed { reason: "truncated MP4 box header" } }
+    let size32 = read_be_u32(data, pos).to_u64()
+    let tag: [u8; 4] = [data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]
+    let hdr_len: u64 = 8
+    let total: u64 = size32
+    if size32 == 1 {
+        if pos + 16 > limit { fail MuxError.Malformed { reason: "truncated MP4 largesize" } }
+        total = read_be_u64(data, pos + 8)
+        hdr_len = 16
+    } else if size32 == 0 {
+        total = limit - pos
+    }
+    if total < hdr_len { fail MuxError.Malformed { reason: "MP4 box smaller than header" } }
+    let end_pos = pos.checked_add(total) catch {
+        std.Overflow => fail MuxError.Malformed { reason: "MP4 box offset overflow" }
+    }
+    if end_pos > limit { fail MuxError.Malformed { reason: "MP4 box exceeds parent bounds" } }
+    BoxSpan { tag, box_start: pos, payload_start: pos + hdr_len, end_pos }
+}
+
+priv fn is_tag(b: BoxSpan, t: [u8; 4]) -> bool {
+    b.tag[0] == t[0] && b.tag[1] == t[1] && b.tag[2] == t[2] && b.tag[3] == t[3]
+}
+
+/// Properly walks `stsd` sample entry headers and nested child boxes (no raw byte false positives).
+priv fn check_stsd_unencrypted(stsd_payload: [u8]) fails { MuxError } {
+    if stsd_payload.len() < 8 { fail MuxError.Malformed { reason: "stsd too short" } }
+    let count = read_be_u32(stsd_payload, 4).to_u64()
+    if count == 0 { fail MuxError.Malformed { reason: "stsd has zero entries" } }
+    let pos: u64 = 8
+    for _ in 0..count {
+        if pos + 8 > stsd_payload.len() { fail MuxError.Malformed { reason: "truncated stsd entry" } }
+        let entry = read_box_at(stsd_payload, pos, stsd_payload.len())?
+        if is_tag(entry, BOX_ENCV) || is_tag(entry, BOX_ENCA) {
+            fail MuxError.Unsupported { reason: "encrypted MP4 sample entry requires ffmpeg" }
+        }
+        // Standard visual sample entry header is 78 bytes; audio is 28 bytes (or 44/64 for v1/v2).
+        // Inspect trailing boxes conservatively after checking exact known offsets.
+        let sub_start_candidates: [u64; 3] = [entry.payload_start + 78, entry.payload_start + 28, entry.payload_start + 44]
+        for cand in sub_start_candidates {
+            if cand + 8 <= entry.end_pos {
+                let try_p: u64 = cand
+                while try_p + 8 <= entry.end_pos {
+                    let s32 = read_be_u32(stsd_payload, try_p).to_u64()
+                    if s32 < 8 || try_p + s32 > entry.end_pos { break }
+                    if slice_eq4(stsd_payload, try_p + 4, BOX_SINF) {
+                        fail MuxError.Unsupported { reason: "encrypted MP4 sinf box requires ffmpeg" }
+                    }
+                    try_p += s32
+                }
+            }
+        }
+        pos = entry.end_pos
+    }
+}
+
+priv struct SampleRef {
+    offset: u64
+    size: u32
+}
+
+priv struct SttsEntry {
+    count: u32
+    delta: u32
+}
+
+priv struct CttsEntry {
+    count: u32
+    offset: i32
+}
+
+priv struct TrexDefaults {
+    track_id: u32
+    def_desc_idx: u32
+    def_dur: u32
+    def_size: u32
+    def_flags: u32
+}
+
+priv struct ParsedMp4Track {
+    is_video: bool
+    width_fixed: u32
+    height_fixed: u32
+    matrix: [u8; 36]
+    mdhd_timescale: u32
+    mdhd_lang: u16
+    stsd_box: Vec<u8>
+    stts: Vec<SttsEntry>
+    ctts: Vec<CttsEntry>
+    ctts_signed: bool
+    stss: Vec<u32>
+    samples: Vec<SampleRef>
+    duration_mdhd: u64
+}
+
+priv fn push_rle_stts(mut out: Vec<SttsEntry>, dur: u32) {
+    let n = out.len()
+    if n > 0 && out[n - 1].delta == dur && out[n - 1].count < std.u32.MAX {
+        out[n - 1].count += 1
+    } else {
+        out.push(SttsEntry { count: 1, delta: dur })
+    }
+}
+
+priv fn push_rle_ctts(mut out: Vec<CttsEntry>, off: i32) {
+    let n = out.len()
+    if n > 0 && out[n - 1].offset == off && out[n - 1].count < std.u32.MAX {
+        out[n - 1].count += 1
+    } else {
+        out.push(CttsEntry { count: 1, offset: off })
+    }
+}
+
+priv fn parse_mp4_input(data: [u8], want_video: bool) -> ParsedMp4Track fails { MuxError } {
+    let total = data.len()
+    let has_ftyp = false
+    let moov_span: Option<BoxSpan> = .None
+    let moofs: Vec<BoxSpan> = []
+    let moof_bytes: u64 = 0
+
+    loop (p: u64 = 0) {
+        if p >= total { break }
+        let b = read_box_at(data, p, total)?
+        let b_end = b.end_pos
+        if is_tag(b, BOX_FTYP) { has_ftyp = true }
+        else if is_tag(b, BOX_MOOV) {
+            if (b.end_pos - b.payload_start) > MAX_MOOV_BYTES {
+                fail MuxError.Unsupported { reason: "moov exceeds 64 MiB" }
+            }
+            moov_span = .Some(b)
+        } else if is_tag(b, BOX_MOOF) {
+            let blen = b.end_pos - b.box_start
+            moof_bytes = moof_bytes.saturating_add(blen)
+            if moof_bytes > MAX_MOOF_TOTAL_BYTES {
+                fail MuxError.Unsupported { reason: "moof total exceeds 128 MiB" }
+            }
+            moofs.push(b)
+        }
+        continue(b_end)
+    }
+
+    if !has_ftyp { fail MuxError.Unsupported { reason: "missing ftyp box" } }
+    let .Some(moov) = moov_span else { fail MuxError.Malformed { reason: "missing moov box" } }
+
+    let trex_list: Vec<TrexDefaults> = []
+    let want_hdlr = if want_video { BOX_VIDE } else { BOX_SOUN }
+    let selected_trak: Option<BoxSpan> = .None
+    let sel_track_id: u32 = 0
+    let sel_width: u32 = 0
+    let sel_height: u32 = 0
+    let sel_matrix: [u8; 36] = [
+        0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0,
+    ]
+    let sel_mdhd_ts: u32 = 0
+    let sel_mdhd_lang: u16 = 0x55c4
+    let sel_stbl: Option<BoxSpan> = .None
+
+    loop (mp: u64 = moov.payload_start) {
+        if mp >= moov.end_pos { break }
+        let mb = read_box_at(data, mp, moov.end_pos)?
+        let mb_end = mb.end_pos
+        if is_tag(mb, BOX_MVEX) {
+            loop (xp: u64 = mb.payload_start) {
+                if xp >= mb.end_pos { break }
+                let xb = read_box_at(data, xp, mb.end_pos)?
+                if is_tag(xb, BOX_TREX) && (xb.end_pos - xb.payload_start) >= 24 {
+                    let o = xb.payload_start
+                    trex_list.push(TrexDefaults {
+                        track_id: read_be_u32(data, o + 4)
+                        def_desc_idx: read_be_u32(data, o + 8)
+                        def_dur: read_be_u32(data, o + 12)
+                        def_size: read_be_u32(data, o + 16)
+                        def_flags: read_be_u32(data, o + 20)
+                    })
+                }
+                continue(xb.end_pos)
+            }
+        } else if is_tag(mb, BOX_TRAK) && selected_trak.is_none() {
+            let tid: u32 = 0
+            let w_fix: u32 = 0
+            let h_fix: u32 = 0
+            let mtx = sel_matrix
+            let mdhd_ts: u32 = 0
+            let mdhd_lang: u16 = 0x55c4
+            let hdlr_match = false
+            let stbl_opt: Option<BoxSpan> = .None
+            loop (tp: u64 = mb.payload_start) {
+                if tp >= mb.end_pos { break }
+                let tb = read_box_at(data, tp, mb.end_pos)?
+                if is_tag(tb, BOX_TKHD) {
+                    let o = tb.payload_start
+                    let ver = data[o]
+                    if ver == 0 && tb.end_pos - o >= 84 {
+                        tid = read_be_u32(data, o + 12)
+                        for i in 0..36 { mtx[i] = data[o + 40 + i] }
+                        w_fix = read_be_u32(data, o + 76)
+                        h_fix = read_be_u32(data, o + 80)
+                    } else if ver == 1 && tb.end_pos - o >= 96 {
+                        tid = read_be_u32(data, o + 20)
+                        for i in 0..36 { mtx[i] = data[o + 52 + i] }
+                        w_fix = read_be_u32(data, o + 88)
+                        h_fix = read_be_u32(data, o + 92)
+                    } else {
+                        fail MuxError.Unsupported { reason: "unsupported tkhd version" }
+                    }
+                } else if is_tag(tb, BOX_MDIA) {
+                    loop (dp: u64 = tb.payload_start) {
+                        if dp >= tb.end_pos { break }
+                        let db = read_box_at(data, dp, tb.end_pos)?
+                        if is_tag(db, BOX_MDHD) {
+                            let o = db.payload_start
+                            let ver = data[o]
+                            if ver == 0 && db.end_pos - o >= 24 {
+                                mdhd_ts = read_be_u32(data, o + 12)
+                                mdhd_lang = read_be_u16(data, o + 20)
+                            } else if ver == 1 && db.end_pos - o >= 36 {
+                                mdhd_ts = read_be_u32(data, o + 20)
+                                mdhd_lang = read_be_u16(data, o + 32)
+                            }
+                        } else if is_tag(db, BOX_HDLR) && db.end_pos - db.payload_start >= 12 {
+                            if slice_eq4(data, db.payload_start + 8, want_hdlr) {
+                                hdlr_match = true
+                            }
+                        } else if is_tag(db, BOX_MINF) {
+                            loop (fp: u64 = db.payload_start) {
+                                if fp >= db.end_pos { break }
+                                let fb = read_box_at(data, fp, db.end_pos)?
+                                let fb_end = fb.end_pos
+                                if is_tag(fb, BOX_STBL) { stbl_opt = .Some(fb) }
+                                continue(fb_end)
+                            }
+                        }
+                        continue(db.end_pos)
+                    }
+                }
+                continue(tb.end_pos)
+            }
+            if hdlr_match && stbl_opt.is_some() && mdhd_ts > 0 {
+                selected_trak = .Some(mb)
+                sel_track_id = tid
+                sel_width = w_fix
+                sel_height = h_fix
+                sel_matrix = mtx
+                sel_mdhd_ts = mdhd_ts
+                sel_mdhd_lang = mdhd_lang
+                sel_stbl = stbl_opt
+            }
+        }
+        continue(mb_end)
+    }
+
+    let .Some(stbl) = sel_stbl else {
+        fail MuxError.Unsupported { reason: "matching MP4 track not found" }
+    }
+
+    let stsd_box: Vec<u8> = []
+    let stts: Vec<SttsEntry> = []
+    let ctts: Vec<CttsEntry> = []
+    let ctts_signed = false
+    let stss: Vec<u32> = []
+    let sample_sizes: Vec<u32> = []
+    let uniform_size: u32 = 0
+    let stsc_first: Vec<u32> = []
+    let stsc_per: Vec<u32> = []
+    let stsc_desc: Vec<u32> = []
+    let chunk_offsets: Vec<u64> = []
+
+    loop (sp: u64 = stbl.payload_start) {
+        if sp >= stbl.end_pos { break }
+        let sb = read_box_at(data, sp, stbl.end_pos)?
+        let o = sb.payload_start
+        if is_tag(sb, BOX_STZ2) {
+            fail MuxError.Unsupported { reason: "stz2 requires ffmpeg" }
+        } else if is_tag(sb, BOX_STSD) {
+            check_stsd_unencrypted(data[o..sb.end_pos])?
+            stsd_box = data[sb.box_start..sb.end_pos].to_vec()
+        } else if is_tag(sb, BOX_STTS) && sb.end_pos - o >= 8 {
+            let n = read_be_u32(data, o + 4).to_u64()
+            for i in 0..n {
+                if o + 8 + i * 8 + 8 > sb.end_pos { break }
+                stts.push(SttsEntry {
+                    count: read_be_u32(data, o + 8 + i * 8)
+                    delta: read_be_u32(data, o + 12 + i * 8)
+                })
+            }
+        } else if is_tag(sb, BOX_CTTS) && sb.end_pos - o >= 8 {
+            ctts_signed = data[o] == 1
+            let n = read_be_u32(data, o + 4).to_u64()
+            for i in 0..n {
+                if o + 8 + i * 8 + 8 > sb.end_pos { break }
+                ctts.push(CttsEntry {
+                    count: read_be_u32(data, o + 8 + i * 8)
+                    offset: read_be_i32(data, o + 12 + i * 8)
+                })
+            }
+        } else if is_tag(sb, BOX_STSS) && sb.end_pos - o >= 8 {
+            let n = read_be_u32(data, o + 4).to_u64()
+            for i in 0..n {
+                if o + 8 + i * 4 + 4 > sb.end_pos { break }
+                stss.push(read_be_u32(data, o + 8 + i * 4))
+            }
+        } else if is_tag(sb, BOX_STSZ) && sb.end_pos - o >= 12 {
+            uniform_size = read_be_u32(data, o + 4)
+            let count = read_be_u32(data, o + 8).to_u64()
+            if count > MAX_SAMPLES { fail MuxError.Unsupported { reason: "too many MP4 samples" } }
+            if uniform_size == 0 {
+                for i in 0..count {
+                    if o + 12 + i * 4 + 4 > sb.end_pos { break }
+                    sample_sizes.push(read_be_u32(data, o + 12 + i * 4))
+                }
+            }
+        } else if is_tag(sb, BOX_STSC) && sb.end_pos - o >= 8 {
+            let n = read_be_u32(data, o + 4).to_u64()
+            for i in 0..n {
+                if o + 8 + i * 12 + 12 > sb.end_pos { break }
+                stsc_first.push(read_be_u32(data, o + 8 + i * 12))
+                stsc_per.push(read_be_u32(data, o + 12 + i * 12))
+                let d_idx = read_be_u32(data, o + 16 + i * 12)
+                if d_idx != 1 { fail MuxError.Unsupported { reason: "multiple sample descriptions require ffmpeg" } }
+                stsc_desc.push(d_idx)
+            }
+        } else if is_tag(sb, BOX_STCO) && sb.end_pos - o >= 8 {
+            let n = read_be_u32(data, o + 4).to_u64()
+            for i in 0..n {
+                if o + 8 + i * 4 + 4 > sb.end_pos { break }
+                chunk_offsets.push(read_be_u32(data, o + 8 + i * 4).to_u64())
+            }
+        } else if is_tag(sb, BOX_CO64) && sb.end_pos - o >= 8 {
+            let n = read_be_u32(data, o + 4).to_u64()
+            for i in 0..n {
+                if o + 8 + i * 8 + 8 > sb.end_pos { break }
+                chunk_offsets.push(read_be_u64(data, o + 8 + i * 8))
+            }
+        }
+        continue(sb.end_pos)
+    }
+
+    if stsd_box.is_empty() { fail MuxError.Malformed { reason: "missing stsd box" } }
+
+    let samples: Vec<SampleRef> = []
+    if !moofs.is_empty() {
+        // Fragmented DASH MP4 (moof/traf/tfhd/trun) path
+        let trex = TrexDefaults { track_id: sel_track_id, def_desc_idx: 1, def_dur: 0, def_size: 0, def_flags: 0 }
+        for tr in trex_list {
+            if tr.track_id == sel_track_id { trex = tr }
+        }
+        let f_stts: Vec<SttsEntry> = []
+        let f_ctts: Vec<CttsEntry> = []
+        let f_ctts_signed = false
+        let f_stss: Vec<u32> = []
+        let any_nonzero_ctts = false
+        let sample_idx: u64 = 0
+
+        for moof in moofs {
+            loop (fp: u64 = moof.payload_start) {
+                if fp >= moof.end_pos { break }
+                let fb = read_box_at(data, fp, moof.end_pos)?
+                if !is_tag(fb, BOX_TRAF) { continue(fb.end_pos) }
+
+                let traf_tid: u32 = 0
+                let base_off = moof.box_start
+                let def_dur = trex.def_dur
+                let def_size = trex.def_size
+                let def_flags = trex.def_flags
+                let traf_ok = false
+                let implicit_off = moof.box_start
+
+                loop (rp: u64 = fb.payload_start) {
+                    if rp >= fb.end_pos { break }
+                    let rb = read_box_at(data, rp, fb.end_pos)?
+                    if is_tag(rb, BOX_SENC) || is_tag(rb, BOX_SAIZ) || is_tag(rb, BOX_SAIO) {
+                        fail MuxError.Unsupported { reason: "encrypted fMP4 requires ffmpeg" }
+                    }
+                    if is_tag(rb, BOX_TFHD) && rb.end_pos - rb.payload_start >= 8 {
+                        let o = rb.payload_start
+                        let flags = read_be_u32(data, o) & 0x00ffffff
+                        traf_tid = read_be_u32(data, o + 4)
+                        traf_ok = traf_tid == sel_track_id
+                        let cur = o + 8
+                        if (flags & 0x01) != 0 && cur + 8 <= rb.end_pos {
+                            base_off = read_be_u64(data, cur)
+                            implicit_off = base_off
+                            cur += 8
+                        }
+                        if (flags & 0x02) != 0 && cur + 4 <= rb.end_pos {
+                            let d_idx = read_be_u32(data, cur)
+                            if traf_ok && d_idx != 1 {
+                                fail MuxError.Unsupported { reason: "fMP4 desc_idx != 1 requires ffmpeg" }
+                            }
+                            cur += 4
+                        }
+                        if (flags & 0x08) != 0 && cur + 4 <= rb.end_pos {
+                            def_dur = read_be_u32(data, cur); cur += 4
+                        }
+                        if (flags & 0x10) != 0 && cur + 4 <= rb.end_pos {
+                            def_size = read_be_u32(data, cur); cur += 4
+                        }
+                        if (flags & 0x20) != 0 && cur + 4 <= rb.end_pos {
+                            def_flags = read_be_u32(data, cur); cur += 4
+                        }
+                    } else if is_tag(rb, BOX_TRUN) && traf_ok && rb.end_pos - rb.payload_start >= 8 {
+                        let o = rb.payload_start
+                        let ver = data[o]
+                        let flags = read_be_u32(data, o) & 0x00ffffff
+                        let count = read_be_u32(data, o + 4).to_u64()
+                        let cur = o + 8
+                        let run_off: u64 = implicit_off
+                        if (flags & 0x01) != 0 && cur + 4 <= rb.end_pos {
+                            let delta = read_be_i32(data, cur).to_i64()
+                            run_off = (base_off.to_i64() + delta).to_u64()
+                            cur += 4
+                        }
+                        let first_flags = def_flags
+                        let has_first_flags = (flags & 0x04) != 0
+                        if has_first_flags && cur + 4 <= rb.end_pos {
+                            first_flags = read_be_u32(data, cur)
+                            cur += 4
+                        }
+                        for si in 0..count {
+                            if sample_idx >= MAX_SAMPLES {
+                                fail MuxError.Unsupported { reason: "too many fMP4 samples" }
+                            }
+                            let s_dur = def_dur
+                            let s_size = def_size
+                            let s_flags = if si == 0 && has_first_flags { first_flags } else { def_flags }
+                            let s_ctts: i32 = 0
+                            if (flags & 0x100) != 0 && cur + 4 <= rb.end_pos {
+                                s_dur = read_be_u32(data, cur); cur += 4
+                            }
+                            if (flags & 0x200) != 0 && cur + 4 <= rb.end_pos {
+                                s_size = read_be_u32(data, cur); cur += 4
+                            }
+                            if (flags & 0x400) != 0 && cur + 4 <= rb.end_pos {
+                                s_flags = read_be_u32(data, cur); cur += 4
+                            }
+                            if (flags & 0x800) != 0 && cur + 4 <= rb.end_pos {
+                                if ver == 1 {
+                                    s_ctts = read_be_i32(data, cur)
+                                    if s_ctts < 0 { f_ctts_signed = true }
+                                } else {
+                                    s_ctts = read_be_u32(data, cur).to_i32()
+                                }
+                                cur += 4
+                            }
+                            if run_off + s_size.to_u64() > total {
+                                fail MuxError.Malformed { reason: "fMP4 sample past EOF" }
+                            }
+                            samples.push(SampleRef { offset: run_off, size: s_size })
+                            run_off += s_size.to_u64()
+                            push_rle_stts(mut f_stts, s_dur)
+                            if (flags & 0x800) != 0 {
+                                push_rle_ctts(mut f_ctts, s_ctts)
+                                if s_ctts != 0 { any_nonzero_ctts = true }
+                            }
+                            if want_video && ((s_flags & 0x00010000) == 0) {
+                                f_stss.push((sample_idx + 1).to_u32())
+                            }
+                            sample_idx += 1
+                        }
+                        implicit_off = run_off
+                    }
+                    continue(rb.end_pos)
+                }
+                continue(fb.end_pos)
+            }
+        }
+        stts = f_stts
+        ctts = if any_nonzero_ctts { f_ctts } else { [] }
+        ctts_signed = f_ctts_signed
+        stss = if want_video && f_stss.len() > 0 && f_stss.len() < samples.len() { f_stss } else { [] }
+    } else {
+        // Non-fragmented path: expand stsc + stco/co64 + stsz
+        let s_idx: u64 = 0
+        let total_samples: u64 = if uniform_size > 0 {
+            let sum: u64 = 0
+            for e in stts { sum += e.count.to_u64() }
+            sum
+        } else {
+            sample_sizes.len()
+        }
+        for ci in 0..chunk_offsets.len() {
+            let chunk_num: u32 = (ci + 1).to_u32()
+            let spc: u32 = 0
+            for si in 0..stsc_first.len() {
+                if stsc_first[si] <= chunk_num { spc = stsc_per[si] } else { break }
+            }
+            let off = chunk_offsets[ci]
+            for _ in 0..spc {
+                if s_idx >= total_samples { break }
+                let sz: u32 = if uniform_size > 0 { uniform_size } else { sample_sizes[s_idx] }
+                if off + sz.to_u64() > total { fail MuxError.Malformed { reason: "MP4 sample past EOF" } }
+                samples.push(SampleRef { offset: off, size: sz })
+                off += sz.to_u64()
+                s_idx += 1
+            }
+        }
+    }
+
+    if samples.is_empty() {
+        fail MuxError.Malformed { reason: "MP4 track contains zero samples" }
+    }
+    let dur: u64 = 0
+    for e in stts {
+        dur += e.count.to_u64() * e.delta.to_u64()
+    }
+    ParsedMp4Track {
+        is_video: want_video
+        width_fixed: sel_width
+        height_fixed: sel_height
+        matrix: sel_matrix
+        mdhd_timescale: sel_mdhd_ts
+        mdhd_lang: sel_mdhd_lang
+        stsd_box
+        stts
+        ctts
+        ctts_signed
+        stss
+        samples
+        duration_mdhd: dur
+    }
+}
+
+priv fn push_box(mut out: std.bytes.Bytes, tag: [u8; 4], payload: [u8]) {
+    out.push_u32_be((payload.len() + 8).to_u32())
+    push_fourcc(mut out, tag)
+    out.push_bytes(payload)
+}
+
+priv fn build_trak(
+    t: ParsedMp4Track
+    track_id: u32
+    movie_dur_ms: u64
+    chunk_offset: u64
+    use_co64: bool
+) -> Vec<u8> {
+    let tk_dur_ms = (t.duration_mdhd.to_f64() * OUTPUT_MOVIE_TIMESCALE.to_f64() / t.mdhd_timescale.to_f64()).round().to_u64()
+    let _ = movie_dur_ms
+
+    // tkhd (v0)
+    let tkhd = std.bytes.Bytes.with_capacity(84)
+    tkhd.push_u32_be(3) // version=0, flags=enabled|in_movie
+    tkhd.push_u32_be(0) // creation_time
+    tkhd.push_u32_be(0) // mod_time
+    tkhd.push_u32_be(track_id)
+    tkhd.push_u32_be(0) // reserved
+    tkhd.push_u32_be(tk_dur_ms.to_u32())
+    tkhd.push_u64_be(0) // reserved[2]
+    tkhd.push_u16_be(0) // layer
+    tkhd.push_u16_be(0) // alternate_group
+    tkhd.push_u16_be(if t.is_video { 0 } else { 0x0100 }) // volume
+    tkhd.push_u16_be(0)
+    tkhd.push_bytes(t.matrix)
+    tkhd.push_u32_be(t.width_fixed)
+    tkhd.push_u32_be(t.height_fixed)
+
+    // mdhd (v0)
+    let mdhd = std.bytes.Bytes.with_capacity(24)
+    mdhd.push_u32_be(0)
+    mdhd.push_u32_be(0)
+    mdhd.push_u32_be(0)
+    mdhd.push_u32_be(t.mdhd_timescale)
+    mdhd.push_u32_be(t.duration_mdhd.to_u32())
+    mdhd.push_u16_be(t.mdhd_lang)
+    mdhd.push_u16_be(0)
+
+    // hdlr
+    let hdlr = std.bytes.Bytes.with_capacity(32)
+    hdlr.push_u32_be(0)
+    hdlr.push_u32_be(0)
+    push_fourcc(mut hdlr, if t.is_video { BOX_VIDE } else { BOX_SOUN })
+    hdlr.push_u32_be(0); hdlr.push_u32_be(0); hdlr.push_u32_be(0)
+    hdlr.push_byte(0)
+
+    // stbl
+    let stbl = std.bytes.Bytes.new()
+    stbl.push_bytes(t.stsd_box)
+
+    let stts = std.bytes.Bytes.with_capacity(8 + t.stts.len() * 8)
+    stts.push_u32_be(0)
+    stts.push_u32_be(t.stts.len().to_u32())
+    for e in t.stts { stts.push_u32_be(e.count); stts.push_u32_be(e.delta) }
+    push_box(mut stbl, BOX_STTS, stts.view_of())
+
+    if !t.ctts.is_empty() {
+        let ctts = std.bytes.Bytes.with_capacity(8 + t.ctts.len() * 8)
+        ctts.push_u32_be(if t.ctts_signed { 0x01000000 } else { 0 })
+        ctts.push_u32_be(t.ctts.len().to_u32())
+        for e in t.ctts { ctts.push_u32_be(e.count); ctts.push_u32_be(e.offset.to_u32()) }
+        push_box(mut stbl, BOX_CTTS, ctts.view_of())
+    }
+    if t.is_video && !t.stss.is_empty() {
+        let stss = std.bytes.Bytes.with_capacity(8 + t.stss.len() * 4)
+        stss.push_u32_be(0)
+        stss.push_u32_be(t.stss.len().to_u32())
+        for n in t.stss { stss.push_u32_be(n) }
+        push_box(mut stbl, BOX_STSS, stss.view_of())
+    }
+
+    // Single chunk stsc
+    let stsc = std.bytes.Bytes.with_capacity(20)
+    stsc.push_u32_be(0)
+    stsc.push_u32_be(1)
+    stsc.push_u32_be(1)
+    stsc.push_u32_be(t.samples.len().to_u32())
+    stsc.push_u32_be(1)
+    push_box(mut stbl, BOX_STSC, stsc.view_of())
+
+    // stsz
+    let stsz = std.bytes.Bytes.with_capacity(12 + t.samples.len() * 4)
+    stsz.push_u32_be(0)
+    stsz.push_u32_be(0)
+    stsz.push_u32_be(t.samples.len().to_u32())
+    for s in t.samples { stsz.push_u32_be(s.size) }
+    push_box(mut stbl, BOX_STSZ, stsz.view_of())
+
+    // stco or co64
+    if use_co64 {
+        let co = std.bytes.Bytes.with_capacity(16)
+        co.push_u32_be(0)
+        co.push_u32_be(1)
+        co.push_u64_be(chunk_offset)
+        push_box(mut stbl, BOX_CO64, co.view_of())
+    } else {
+        let co = std.bytes.Bytes.with_capacity(12)
+        co.push_u32_be(0)
+        co.push_u32_be(1)
+        co.push_u32_be(chunk_offset.to_u32())
+        push_box(mut stbl, BOX_STCO, co.view_of())
+    }
+
+    // minf
+    let minf = std.bytes.Bytes.new()
+    if t.is_video {
+        let vmhd = std.bytes.Bytes.with_capacity(12)
+        vmhd.push_u32_be(1)
+        vmhd.push_u64_be(0)
+        push_box(mut minf, b"vmhd", vmhd.view_of())
+    } else {
+        let smhd = std.bytes.Bytes.with_capacity(8)
+        smhd.push_u32_be(0)
+        smhd.push_u32_be(0)
+        push_box(mut minf, b"smhd", smhd.view_of())
+    }
+    let url_b = std.bytes.Bytes.with_capacity(4)
+    url_b.push_u32_be(1) // self-contained flag
+    let dref = std.bytes.Bytes.with_capacity(20)
+    dref.push_u32_be(0)
+    dref.push_u32_be(1)
+    push_box(mut dref, b"url ", url_b.view_of())
+    let dinf = std.bytes.Bytes.new()
+    push_box(mut dinf, b"dref", dref.view_of())
+    push_box(mut minf, b"dinf", dinf.view_of())
+    push_box(mut minf, BOX_STBL, stbl.view_of())
+
+    let mdia = std.bytes.Bytes.new()
+    push_box(mut mdia, BOX_MDHD, mdhd.view_of())
+    push_box(mut mdia, BOX_HDLR, hdlr.view_of())
+    push_box(mut mdia, BOX_MINF, minf.view_of())
+
+    let trak = std.bytes.Bytes.new()
+    push_box(mut trak, BOX_TKHD, tkhd.view_of())
+    push_box(mut trak, BOX_MDIA, mdia.view_of())
+
+    let wrapped = std.bytes.Bytes.new()
+    push_box(mut wrapped, BOX_TRAK, trak.view_of())
+    std.bytes.Bytes.into_vec(move wrapped)
+}
+
+priv fn build_moov(
+    v: ParsedMp4Track
+    a: ParsedMp4Track
+    v_chunk_off: u64
+    a_chunk_off: u64
+    use_co64: bool
+) -> Vec<u8> {
+    let v_ms = (v.duration_mdhd.to_f64() * OUTPUT_MOVIE_TIMESCALE.to_f64() / v.mdhd_timescale.to_f64()).round().to_u64()
+    let a_ms = (a.duration_mdhd.to_f64() * OUTPUT_MOVIE_TIMESCALE.to_f64() / a.mdhd_timescale.to_f64()).round().to_u64()
+    let movie_ms = if v_ms > a_ms { v_ms } else { a_ms }
+
+    let mvhd = std.bytes.Bytes.with_capacity(100)
+    mvhd.push_u32_be(0)
+    mvhd.push_u32_be(0)
+    mvhd.push_u32_be(0)
+    mvhd.push_u32_be(OUTPUT_MOVIE_TIMESCALE.to_u32())
+    mvhd.push_u32_be(movie_ms.to_u32())
+    mvhd.push_u32_be(0x00010000) // rate 1.0
+    mvhd.push_u16_be(0x0100)     // volume 1.0
+    mvhd.push_u16_be(0)
+    mvhd.push_u64_be(0)
+    let id_mtx: [u8; 36] = [
+        0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0,
+    ]
+    mvhd.push_bytes(id_mtx)
+    for _ in 0..24 { mvhd.push_byte(0) } // pre_defined[6]
+    mvhd.push_u32_be(3) // next_track_id
+
+    let body = std.bytes.Bytes.new()
+    push_box(mut body, BOX_MVHD, mvhd.view_of())
+    body.push_bytes(build_trak(v, 1, movie_ms, v_chunk_off, use_co64))
+    body.push_bytes(build_trak(a, 2, movie_ms, a_chunk_off, use_co64))
+
+    let out = std.bytes.Bytes.new()
+    push_box(mut out, BOX_MOOV, body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Pure-Blood MP4/fMP4 faststart copy-merger (`ftyp` + `moov` + `mdat`).
+pub fn merge_mp4(video_path: str, audio_path: str, out_path: str) needs { std.sys.Fs } fails { MuxError } {
+    let v_raw = read_file_bytes(video_path)?
+    let a_raw = read_file_bytes(audio_path)?
+    let v = parse_mp4_input(v_raw, true)?
+    let a = parse_mp4_input(a_raw, false)?
+
+    let v_mdat_len: u64 = 0
+    for s in v.samples { v_mdat_len += s.size.to_u64() }
+    let a_mdat_len: u64 = 0
+    for s in a.samples { a_mdat_len += s.size.to_u64() }
+    let mdat_payload = v_mdat_len + a_mdat_len
+    let use_64_mdat = (mdat_payload + 8) > std.u32.MAX.to_u64()
+    let mdat_hdr_len: u64 = if use_64_mdat { 16 } else { 8 }
+
+    // ftyp box (isom / iso2 / avc1 / mp41)
+    let ftyp_payload = std.bytes.Bytes.with_capacity(24)
+    push_fourcc(mut ftyp_payload, b"isom")
+    ftyp_payload.push_u32_be(512)
+    push_fourcc(mut ftyp_payload, b"isom")
+    push_fourcc(mut ftyp_payload, b"iso2")
+    push_fourcc(mut ftyp_payload, b"mp41")
+    let ftyp = std.bytes.Bytes.new()
+    push_box(mut ftyp, BOX_FTYP, ftyp_payload.view_of())
+
+    let probe = build_moov(v, a, 0, 0, false)
+    let use_co64 = (ftyp.len() + probe.len() + mdat_hdr_len + mdat_payload) > std.u32.MAX.to_u64()
+
+    let moov_bytes = build_moov(v, a, 0, 0, use_co64)
+    let v_off = ftyp.len() + moov_bytes.len() + mdat_hdr_len
+    let a_off = v_off + v_mdat_len
+    moov_bytes = build_moov(v, a, v_off, a_off, use_co64)
+    // Re-converge once in case chunk offset width changed
+    let v_off2 = ftyp.len() + moov_bytes.len() + mdat_hdr_len
+    let a_off2 = v_off2 + v_mdat_len
+    if v_off2 != v_off {
+        moov_bytes = build_moov(v, a, v_off2, a_off2, use_co64)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(ftyp.len() + moov_bytes.len() + mdat_hdr_len + mdat_payload)
+    out.push_bytes(ftyp.view_of())
+    out.push_bytes(moov_bytes)
+    if use_64_mdat {
+        out.push_u32_be(1)
+        push_fourcc(mut out, b"mdat")
+        out.push_u64_be(mdat_payload + 16)
+    } else {
+        out.push_u32_be((mdat_payload + 8).to_u32())
+        push_fourcc(mut out, b"mdat")
+    }
+    for s in v.samples {
+        out.push_bytes(v_raw[s.offset..(s.offset + s.size.to_u64())])
+    }
+    for s in a.samples {
+        out.push_bytes(a_raw[s.offset..(s.offset + s.size.to_u64())])
+    }
+    write_file_atomic(out_path, out.view_of())?
+}

@@ -1,0 +1,566 @@
+/// Pure-Blood URL parsing and normalization helpers (scheme, host, port, path, query, fragment)
+/// plus O(1) domain routing and bare YouTube ID / browse-target normalization.
+namespace mh_core
+
+/// Parsed components of an absolute HTTP(S) (or other schemed) URL.
+@derive(Eq, Show)
+pub struct ParsedUrl {
+    pub raw: str
+    pub scheme: str
+    pub userinfo: Option<str> = .None
+    pub host: str
+    pub port: Option<u16> = .None
+    pub path: str
+    pub query: Option<str> = .None
+    pub fragment: Option<str> = .None
+}
+
+/// Returns true if byte `b` is an ASCII letter, digit, `-`, or `_`.
+pub fn is_id_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+}
+
+/// Returns true if byte `b` is an ASCII letter or digit.
+pub fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+/// Returns true if byte `b` is ASCII whitespace.
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c
+}
+
+/// Returns true if byte `b` is a valid ASCII hex digit.
+pub fn is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Converts a single ASCII hex digit byte to `0..=15`.
+pub fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(10 + (b - 'a')) }
+    else if b >= 'A' && b <= 'F' { .Some(10 + (b - 'A')) }
+    else { .None }
+}
+
+/// Returns true if `s` has length 11 and contains only `[A-Za-z0-9_-]`.
+pub fn is_bare_youtube_video_id(s: str) -> bool {
+    if s.len() != 11 { return false }
+    for i in 0..s.len() {
+        if !is_id_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// Returns true if all bytes in `s` satisfy `is_id_byte`.
+pub fn is_all_id_chars(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !is_id_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// Returns true if `s` contains any ASCII whitespace byte.
+priv fn contains_whitespace(s: str) -> bool {
+    for i in 0..s.len() {
+        if is_ascii_ws(s.byte(i)) { return true }
+    }
+    false
+}
+
+/// Parses an absolute URL into scheme, optional userinfo, host, port, path, query, and fragment.
+pub fn parse_url(raw: str) -> ParsedUrl fails { mh_types.PluginError } {
+    let s = raw.trim()
+    let scheme_end = s.find("://") catch {
+        std.NotFound => fail mh_types.PluginError.InvalidUrl { message: "$raw: relative URL without a base" }
+    }
+    if scheme_end == 0 {
+        fail mh_types.PluginError.InvalidUrl { message: "$raw: missing URL scheme" }
+    }
+    let scheme_slice: view str = s[..scheme_end]
+    let scheme = std.text.ascii_lower_str(scheme_slice.to_owned())
+    let first = scheme.byte(0)
+    if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) {
+        fail mh_types.PluginError.InvalidUrl { message: "$raw: invalid URL scheme" }
+    }
+    for i in 1..scheme.len() {
+        let b = scheme.byte(i)
+        if !(is_ascii_alnum(b) || b == '+' || b == '-' || b == '.') {
+            fail mh_types.PluginError.InvalidUrl { message: "$raw: invalid URL scheme" }
+        }
+    }
+
+    let after_scheme: view str = s[(scheme_end + 3)..]
+    let rest_len = after_scheme.len()
+
+    // Separate fragment (#...)
+    let frag_idx = loop (i: u64 = 0) {
+        if i >= rest_len { break rest_len }
+        if after_scheme.byte(i) == '#' { break i }
+        continue(i + 1)
+    }
+    let before_frag: view str = after_scheme[..frag_idx]
+    let fragment: Option<str> = if frag_idx < rest_len {
+        let fv: view str = after_scheme[(frag_idx + 1)..]
+        .Some(fv.to_owned())
+    } else {
+        .None
+    }
+
+    // Separate query (?...)
+    let bf_len = before_frag.len()
+    let q_idx = loop (i: u64 = 0) {
+        if i >= bf_len { break bf_len }
+        if before_frag.byte(i) == '?' { break i }
+        continue(i + 1)
+    }
+    let before_q: view str = before_frag[..q_idx]
+    let query: Option<str> = if q_idx < bf_len {
+        let qv: view str = before_frag[(q_idx + 1)..]
+        .Some(qv.to_owned())
+    } else {
+        .None
+    }
+
+    // Separate authority and path
+    let bq_len = before_q.len()
+    let path_idx = loop (i: u64 = 0) {
+        if i >= bq_len { break bq_len }
+        let b = before_q.byte(i)
+        if b == '/' || b == '\\' { break i }
+        continue(i + 1)
+    }
+    let authority: view str = before_q[..path_idx]
+    let path: str = if path_idx < bq_len {
+        let pv: view str = before_q[path_idx..]
+        pv.to_owned()
+    } else {
+        "/"
+    }
+
+    // Separate optional userinfo (last '@' in authority)
+    let auth_len = authority.len()
+    let at_idx: Option<u64> = loop (i: u64 = 0, found: Option<u64> = .None) {
+        if i >= auth_len { break found }
+        if authority.byte(i) == '@' {
+            continue(i + 1, .Some(i))
+        }
+        continue(i + 1, found)
+    }
+    let userinfo: Option<str> = if at_idx is .Some(pos) {
+        let uv: view str = authority[..pos]
+        .Some(uv.to_owned())
+    } else {
+        .None
+    }
+    let hostport: view str = if at_idx is .Some(pos) {
+        authority[(pos + 1)..]
+    } else {
+        authority
+    }
+    if hostport.is_empty() {
+        fail mh_types.PluginError.InvalidUrl { message: "$raw: URL has no host" }
+    }
+
+    // Parse IPv6 literal [...] or host[:port]
+    let hp_len = hostport.len()
+    let host: str = ""
+    let port: Option<u16> = .None
+    if hostport.byte(0) == '[' {
+        let close_idx = loop (i: u64 = 1) {
+            if i >= hp_len {
+                fail mh_types.PluginError.InvalidUrl { message: "$raw: unclosed IPv6 literal" }
+            }
+            if hostport.byte(i) == ']' { break i }
+            continue(i + 1)
+        }
+        let hv: view str = hostport[..(close_idx + 1)]
+        host = std.text.ascii_lower_str(hv.to_owned())
+        if close_idx + 1 < hp_len {
+            if hostport.byte(close_idx + 1) != ':' {
+                fail mh_types.PluginError.InvalidUrl { message: "$raw: invalid characters after IPv6 host" }
+            }
+            let pv: view str = hostport[(close_idx + 2)..]
+            let p_str = pv.to_owned()
+            if !p_str.is_empty() {
+                let p_num = std.num.parse_u64(p_str) catch {
+                    _ => fail mh_types.PluginError.InvalidUrl { message: "$raw: invalid port '$p_str'" }
+                }
+                if p_num > 65535 {
+                    fail mh_types.PluginError.InvalidUrl { message: "$raw: port out of range '$p_str'" }
+                }
+                port = .Some(p_num.to_u16())
+            }
+        }
+    } else {
+        let colon_idx: Option<u64> = loop (i: u64 = 0) {
+            if i >= hp_len { break .None }
+            if hostport.byte(i) == ':' { break .Some(i) }
+            continue(i + 1)
+        }
+        if colon_idx is .Some(cp) {
+            let hv: view str = hostport[..cp]
+            host = std.text.ascii_lower_str(hv.to_owned())
+            let pv: view str = hostport[(cp + 1)..]
+            let p_str = pv.to_owned()
+            if !p_str.is_empty() {
+                let p_num = std.num.parse_u64(p_str) catch {
+                    _ => fail mh_types.PluginError.InvalidUrl { message: "$raw: invalid port '$p_str'" }
+                }
+                if p_num > 65535 {
+                    fail mh_types.PluginError.InvalidUrl { message: "$raw: port out of range '$p_str'" }
+                }
+                port = .Some(p_num.to_u16())
+            }
+        } else {
+            host = std.text.ascii_lower_str(hostport.to_owned())
+        }
+    }
+
+    if host.is_empty() {
+        fail mh_types.PluginError.InvalidUrl { message: "$raw: URL has no host" }
+    }
+
+    ParsedUrl {
+        raw: s.clone()
+        scheme
+        userinfo
+        host
+        port
+        path
+        query
+        fragment
+    }
+}
+
+/// Strips query, fragment, and userinfo before logging a URL (mirrors `redact_url`).
+pub fn redact_url(raw: str) -> str {
+    let parsed = parse_url(raw) catch {
+        _ => return "<invalid-url>"
+    }
+    let port_part = if parsed.port is .Some(p) { ":$p" } else { "" }
+    "${parsed.scheme}://${parsed.host}$port_part${parsed.path}"
+}
+
+/// Normalizes domain strings (trim whitespace, leading/trailing dots, lowercase).
+pub fn normalize_domain(domain: str) -> str {
+    let s = domain.trim()
+    let len = s.len()
+    let start = loop (i: u64 = 0) {
+        if i >= len || s.byte(i) != '.' { break i }
+        continue(i + 1)
+    }
+    let end = loop (j: u64 = len) {
+        if j <= start || s.byte(j - 1) != '.' { break j }
+        continue(j - 1)
+    }
+    let slice: view str = s[start..end]
+    std.text.ascii_lower_str(slice.to_owned())
+}
+
+/// Returns true if `s` looks like a schemeless domain/path URL (e.g. `youtube.com/watch?v=...`).
+priv fn looks_like_schemeless_url(s: str) -> bool {
+    if s.starts_with(".") || s.starts_with("/") || s.starts_with("\\") || s.contains("..") {
+        return false
+    }
+    let stop = loop (i: u64 = 0) {
+        if i >= s.len() { break s.len() }
+        let b = s.byte(i)
+        if b == '/' || b == '?' || b == '#' { break i }
+        continue(i + 1)
+    }
+    let host_part: view str = s[..stop]
+    if host_part.is_empty() || !host_part.contains(".") {
+        return false
+    }
+    for i in 0..host_part.len() {
+        let b = host_part.byte(i)
+        if !(is_ascii_alnum(b) || b == '.' || b == '-' || b == ':') {
+            return false
+        }
+    }
+    true
+}
+
+/// Ensures `parsed.scheme` is `http` or `https`.
+pub fn ensure_http_scheme(parsed: ParsedUrl, original: str) fails { mh_types.PluginError } {
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        fail mh_types.PluginError.InvalidUrl {
+            message: "$original: unsupported URL scheme '${parsed.scheme}'"
+        }
+    }
+}
+
+/// Normalizes user-supplied media URLs, schemeless URLs, and bare 11-char YouTube IDs.
+pub fn normalize_input_url(raw: str) -> str fails { mh_types.PluginError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail mh_types.PluginError.InvalidUrl { message: ": relative URL without a base" }
+    }
+    if contains_whitespace(trimmed) {
+        fail mh_types.PluginError.InvalidUrl { message: "$trimmed: relative URL without a base" }
+    }
+    if trimmed.contains("://") {
+        let parsed = parse_url(trimmed)?
+        ensure_http_scheme(parsed, trimmed)?
+        return trimmed.clone()
+    }
+    if is_bare_youtube_video_id(trimmed) {
+        return "https://www.youtube.com/watch?v=$trimmed"
+    }
+    if looks_like_schemeless_url(trimmed) {
+        let candidate = "https://$trimmed"
+        let parsed = parse_url(candidate)?
+        if parsed.host.contains(".") {
+            return candidate
+        }
+    }
+    fail mh_types.PluginError.InvalidUrl { message: "$trimmed: relative URL without a base" }
+}
+
+/// Normalizes channel/playlist browse targets (including bare `UC...`, `PL...`, `VL...`, `UU...`, `OL...`).
+pub fn normalize_browse_url(raw: str) -> str fails { mh_types.PluginError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || contains_whitespace(trimmed) {
+        fail mh_types.PluginError.InvalidUrl { message: "$trimmed: invalid browse target" }
+    }
+    if !trimmed.contains("/") && !trimmed.contains(":") && !trimmed.contains(".") {
+        if trimmed.starts_with("UC") && trimmed.len() >= 10 && is_all_id_chars(trimmed) {
+            return "https://www.youtube.com/channel/$trimmed"
+        }
+        if trimmed.starts_with("VL") && trimmed.len() >= 12 {
+            let pl: view str = trimmed[2..]
+            if is_all_id_chars(pl.to_owned()) {
+                return "https://www.youtube.com/playlist?list=$pl"
+            }
+        }
+        if (trimmed.starts_with("PL") || trimmed.starts_with("UU") || trimmed.starts_with("OL"))
+            && trimmed.len() >= 10
+            && is_all_id_chars(trimmed)
+        {
+            return "https://www.youtube.com/playlist?list=$trimmed"
+        }
+    }
+    normalize_input_url(trimmed)?
+}
+
+/// Resolves a relative URI against an already-parsed base HTTP(S) URL.
+pub fn resolve_relative_url(base: ParsedUrl, raw: str) -> str fails { mh_types.PluginError } {
+    let t = raw.trim()
+    if t.is_empty() {
+        fail mh_types.PluginError.Parse { context: "resolve URL", message: "empty URI" }
+    }
+    if t.contains("://") {
+        let abs = parse_url(t)?
+        ensure_http_scheme(abs, t)?
+        return t.clone()
+    }
+    let port_part = if base.port is .Some(p) { ":$p" } else { "" }
+    let origin = "${base.scheme}://${base.host}$port_part"
+    if t.starts_with("//") {
+        let candidate = "${base.scheme}:$t"
+        let abs = parse_url(candidate)?
+        ensure_http_scheme(abs, candidate)?
+        return candidate
+    }
+    if t.starts_with("/") {
+        return "$origin$t"
+    }
+    if t.starts_with("?") {
+        return "$origin${base.path}$t"
+    }
+    // Relative path against directory of base.path
+    let path_len = base.path.len()
+    let last_slash = loop (i: u64 = 0, found: u64 = 0) {
+        if i >= path_len { break found }
+        if base.path.byte(i) == '/' { continue(i + 1, i) }
+        continue(i + 1, found)
+    }
+    let dir: view str = base.path[..(last_slash + 1)]
+    "$origin$dir$t"
+}
+
+/// Percent-decodes a query component (treating `+` as space when `plus_as_space` is true).
+pub fn percent_decode(input: str, plus_as_space: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let len = input.len()
+    loop (i: u64 = 0) {
+        if i >= len { break }
+        let b = input.byte(i)
+        if b == '%' && i + 2 < len {
+            let hi = hex_val(input.byte(i + 1))
+            let lo = hex_val(input.byte(i + 2))
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push_byte((h << 4) | l)
+                continue(i + 3)
+            }
+        }
+        if plus_as_space && b == '+' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? input.clone()
+}
+
+/// Percent-encodes `input` for query parameter values (RFC 3986 unreserved kept verbatim).
+pub fn percent_encode(input: str) -> str {
+    let hex_chars: [u8; 16] = b"0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(input.len() + 8)
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        if is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_chars[(b >> 4).to_u64()])
+            out.push_byte(hex_chars[(b & 0x0f).to_u64()])
+        }
+    }
+    out.to_str() ?? input.clone()
+}
+
+/// Key/value pair parsed from a URL query string.
+@derive(Eq, Show)
+pub struct QueryPair {
+    pub key: str
+    pub value: str
+}
+
+/// Parses query pairs from a raw URL string.
+pub fn query_pairs(raw_url: str) -> Vec<QueryPair> {
+    let parsed = parse_url(raw_url) catch { _ => return [] }
+    let .Some(q) = parsed.query else { return [] }
+    let out: Vec<QueryPair> = []
+    for part in q.split("&") {
+        if part.is_empty() { continue }
+        let eq = part.find("=") catch { std.NotFound => part.len() }
+        let k_view: view str = part[..eq]
+        let key = percent_decode(k_view.to_owned(), true)
+        let value = if eq < part.len() {
+            let v_view: view str = part[(eq + 1)..]
+            percent_decode(v_view.to_owned(), true)
+        } else {
+            ""
+        }
+        out.push(QueryPair { key, value })
+    }
+    out
+}
+
+/// Looks up the first value for query parameter `name` in `raw_url`.
+pub fn query_param(raw_url: str, name: str) -> Option<str> {
+    for pair in query_pairs(raw_url) {
+        if pair.key == name {
+            return .Some(pair.value.clone())
+        }
+    }
+    .None
+}
+
+/// Appends `key=encoded(value)` to a URL while preserving exact encoding of existing params and fragment.
+pub fn append_query_param(raw_url: str, key: str, value: str) -> str {
+    let encoded_key = percent_encode(key)
+    let encoded_val = percent_encode(value)
+    let hash_pos = raw_url.find("#") catch { std.NotFound => raw_url.len() }
+    let head: view str = raw_url[..hash_pos]
+    let frag: view str = raw_url[hash_pos..]
+    let sep = if head.contains("?") {
+        if head.ends_with("?") || head.ends_with("&") { "" } else { "&" }
+    } else {
+        "?"
+    }
+    "$head$sep$encoded_key=$encoded_val$frag"
+}
+
+/// Replaces (or appends) query parameter `key` while preserving all other params verbatim.
+pub fn set_query_param(raw_url: str, key: str, value: str) -> str {
+    let encoded_val = percent_encode(value)
+    let hash_pos = raw_url.find("#") catch { std.NotFound => raw_url.len() }
+    let head: view str = raw_url[..hash_pos]
+    let frag: view str = raw_url[hash_pos..]
+    let q_pos = head.find("?") catch {
+        std.NotFound => return "$head?${percent_encode(key)}=$encoded_val$frag"
+    }
+    let base: view str = head[..q_pos]
+    let raw_q: view str = head[(q_pos + 1)..]
+    let rebuilt: Vec<str> = []
+    let replaced = false
+    for part in raw_q.to_owned().split("&") {
+        if part.is_empty() { continue }
+        let eq = part.find("=") catch { std.NotFound => part.len() }
+        let pk: view str = part[..eq]
+        if pk.to_owned() == key {
+            rebuilt.push("${percent_encode(key)}=$encoded_val")
+            replaced = true
+        } else {
+            rebuilt.push(part.clone())
+        }
+    }
+    if !replaced {
+        rebuilt.push("${percent_encode(key)}=$encoded_val")
+    }
+    "$base?${std.text.join(rebuilt, "&")}$frag"
+}
+
+/// Splits path segments of `parsed.path`, skipping empty segments.
+pub fn path_segments(parsed: ParsedUrl) -> Vec<str> {
+    let out: Vec<str> = []
+    for seg in parsed.path.split("/") {
+        if !seg.is_empty() {
+            out.push(seg.clone())
+        }
+    }
+    out
+}
+
+/// O(1) hash-table domain router mapping normalized hostnames to plugin IDs.
+pub struct DomainRouter {
+    routes: Map<str, str>
+}
+
+pub fn DomainRouter.new() -> DomainRouter {
+    DomainRouter { routes: Map.new() }
+}
+
+pub fn DomainRouter.register(mut r: DomainRouter, manifest: mh_types.PluginManifest) {
+    for domain in manifest.domains {
+        let norm = normalize_domain(domain)
+        if !norm.is_empty() {
+            r.routes.insert(norm, manifest.id.clone())
+        }
+    }
+}
+
+pub fn DomainRouter.route_count(r: DomainRouter) -> u64 {
+    r.routes.len()
+}
+
+/// Resolves an `http`/`https` URL to its owning plugin ID in O(1) time.
+pub fn DomainRouter.resolve(r: DomainRouter, raw_url: str) -> str fails { mh_types.PluginError } {
+    let parsed = parse_url(raw_url)?
+    ensure_http_scheme(parsed, raw_url)?
+    let normalized = normalize_domain(parsed.host)
+    if r.routes.get_view(normalized) is .Some(id) {
+        return id.to_owned()
+    }
+    // Walk parent domain suffixes: www.youtube.com -> youtube.com
+    loop (slice: str = normalized.clone()) {
+        let dot = slice.find(".") catch { std.NotFound => break }
+        if dot + 1 >= slice.len() { break }
+        let next_view: view str = slice[(dot + 1)..]
+        let next = next_view.to_owned()
+        if r.routes.get_view(next) is .Some(id) {
+            return id.to_owned()
+        }
+        continue(next)
+    }
+    fail mh_types.PluginError.UnsupportedDomain { domain: normalized }
+}

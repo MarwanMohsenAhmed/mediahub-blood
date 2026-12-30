@@ -1,0 +1,101 @@
+/// Playlist/channel detection, `--batch-file`, `--playlist-items`, and `--download-archive`.
+/// Fixes a subtle bug from mediahub-rs: uses actual `plugin_id` on BOTH archive read and write.
+namespace mh_cli
+
+/// Returns true if `raw` looks like a playlist or channel URL/ID.
+pub fn is_playlist_or_channel_url(raw: str) -> bool {
+    let t = raw.trim()
+    if t.contains("/playlist?") || t.contains("/@") || t.contains("/channel/")
+        || t.contains("/c/") || t.contains("/user/")
+    {
+        return true
+    }
+    if !t.contains("/") && !t.contains(" ") && t.len() >= 16 {
+        return t.starts_with("PL") || t.starts_with("UU") || t.starts_with("OLAK5uy_") || t.starts_with("UC")
+    }
+    false
+}
+
+/// Parses `--batch-file` text (strips BOM, ignores blanks and `#` comments, keeps `#frag` in URLs).
+pub fn parse_batch_entries(content: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw_line in content.lines() {
+        let line = raw_line.trim()
+        if line.len() >= 3 && line.byte(0) == 0xef && line.byte(1) == 0xbb && line.byte(2) == 0xbf {
+            let rv: view str = line[3..]
+            line = rv.to_owned().trim()
+        }
+        if line.is_empty() || line.starts_with("#") { continue }
+        out.push(line)
+    }
+    out
+}
+
+/// Parses 1-indexed `--playlist-items` (e.g. `1-3,5,7-`) into a deduplicated ordered list.
+pub fn parse_playlist_items(spec: str, total_available: u64) -> Vec<u64> fails { mh_types.PluginError } {
+    let out: Vec<u64> = []
+    let seen: Set<u64> = []
+    for raw in spec.split(",") {
+        let t = raw.trim()
+        if t.is_empty() { continue }
+        let dash = t.find("-") catch { std.NotFound => std.u64.MAX }
+        if dash != std.u64.MAX {
+            let sv: view str = t[..dash]
+            let ev: view str = t[(dash + 1)..]
+            let s_str = sv.to_owned().trim()
+            let e_str = ev.to_owned().trim()
+            let start: u64 = if s_str.is_empty() { 1 } else {
+                std.num.parse_u64(s_str) catch { _ => fail mh_types.PluginError.InvalidUrl { message: "invalid playlist item start '$s_str'" } }
+            }
+            let end: u64 = if e_str.is_empty() { total_available } else {
+                std.num.parse_u64(e_str) catch { _ => fail mh_types.PluginError.InvalidUrl { message: "invalid playlist item end '$e_str'" } }
+            }
+            if start == 0 || end < start {
+                fail mh_types.PluginError.InvalidUrl { message: "invalid playlist range '$t'" }
+            }
+            let hi = if end > total_available { total_available } else { end }
+            for idx in start..=hi {
+                if seen.insert(idx) { out.push(idx) }
+            }
+        } else {
+            let idx = std.num.parse_u64(t) catch { _ => fail mh_types.PluginError.InvalidUrl { message: "invalid playlist item '$t'" } }
+            if idx == 0 {
+                fail mh_types.PluginError.InvalidUrl { message: "playlist item indices are 1-based (got 0)" }
+            }
+            if idx <= total_available && seen.insert(idx) {
+                out.push(idx)
+            }
+        }
+    }
+    out
+}
+
+pub fn archive_entry_key(plugin_id: str, item_id: str) -> str {
+    "${std.text.ascii_lower_str(plugin_id)} $item_id"
+}
+
+pub fn load_download_archive(path: str) -> Set<str> needs { std.sys.Fs } {
+    let set: Set<str> = []
+    if !(std.sys.Fs.exists(path) ?? false) { return set }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    for raw_line in text.lines() {
+        let t = raw_line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        set.insert(t)
+    }
+    set
+}
+
+/// Appends `<plugin_id> <item_id>` safely to archive file (fixed plugin_id bug from mediahub-rs).
+pub fn append_download_archive(path: str, plugin_id: str, item_id: str) needs { std.sys.Fs } fails { mh_types.PluginError } {
+    let entry = archive_entry_key(plugin_id, item_id)
+    let prev = if std.sys.Fs.exists(path) ?? false { std.sys.Fs.read_text(path) ?? "" } else { "" }
+    let next = if prev.is_empty() {
+        "$entry\n"
+    } else if prev.ends_with("\n") {
+        "$prev$entry\n"
+    } else {
+        "$prev\n$entry\n"
+    }
+    mh_dl.atomic_write_bytes(path, std.bytes.of_str(next))?
+}

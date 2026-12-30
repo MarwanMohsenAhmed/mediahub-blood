@@ -1,0 +1,70 @@
+/// Hardened launcher manifest validator and scanner (Blood rewrite of apps/mh-launcher).
+namespace mh_launcher
+
+priv fn is_allowed_default_exe(exe: str) -> bool {
+    match std.text.ascii_lower_str(exe.trim()) {
+        "mh" | "mh.exe" | "mhb" | "mhb.exe" | "mh-cli" | "mh-cli.exe" => true
+        _ => false
+    }
+}
+
+priv fn has_dangerous_override_flag(args: [str]) -> Option<str> {
+    for a in args {
+        let l = std.text.ascii_lower_str(a.trim())
+        if l == "--ffmpeg" || l.starts_with("--ffmpeg=")
+            || l == "--po-token-url" || l.starts_with("--po-token-url=")
+            || l == "--matrix-url" || l.starts_with("--matrix-url=")
+        {
+            return .Some(a.clone())
+        }
+    }
+    .None
+}
+
+/// Validates launcher manifest executable, working_dir, and args against spawn policy.
+pub fn validate_launch_manifest(
+    m: mh_types.LauncherAppManifest
+    allow_untrusted: bool
+) fails { mh_types.PluginError } {
+    let exe = m.executable.trim()
+    if exe.is_empty() {
+        fail mh_types.PluginError.InvalidUrl { message: "manifest '${m.id}' has empty executable" }
+    }
+    if exe.starts_with("\\\\") || exe.starts_with("//") || exe.contains("..") {
+        fail mh_types.PluginError.InvalidUrl { message: "blocked unsafe executable path '$exe'" }
+    }
+    if m.working_dir is .Some(wd) {
+        if wd.starts_with("\\\\") || wd.starts_with("//") || wd.contains("..") {
+            fail mh_types.PluginError.InvalidUrl { message: "blocked unsafe working_dir '$wd'" }
+        }
+    }
+    if !allow_untrusted {
+        if exe.contains("/") || exe.contains("\\") || exe.contains(":") {
+            fail mh_types.PluginError.InvalidUrl {
+                message: "untrusted manifest path '$exe' rejected (set MEDIAHUB_ALLOW_UNTRUSTED_MANIFESTS=1 to override)"
+            }
+        }
+        if !is_allowed_default_exe(exe) {
+            fail mh_types.PluginError.InvalidUrl {
+                message: "executable '$exe' is not in default allowlist (mh, mhb, mh-cli)"
+            }
+        }
+        if has_dangerous_override_flag(m.args) is .Some(bad) {
+            fail mh_types.PluginError.InvalidUrl {
+                message: "manifest '${m.id}' contains blocked override flag '$bad'"
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() || args[0] == "list" {
+            std.sys.Stdio.write_out("Built-in plugin: youtube (0.2.0-blood)\n") ?? ()
+            return 0
+        }
+        std.sys.Stdio.write_out("mh-launcher-blood: subcommands: list, scan, init-sample, launch <id>\n") ?? ()
+        0
+    }
+}

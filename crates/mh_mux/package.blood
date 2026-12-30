@@ -1,0 +1,10 @@
+/// Pure-Blood zero-dependency container copy-mergers (no ffmpeg required).
+/// Supports WebM/Matroska (EBML with Duration, Cues, SeekHead) and non-fragmented
+/// + fragmented DASH MP4/fMP4 (`moof`/`trun` -> faststart `ftyp`+`moov`+`mdat`).
+Package {
+    name: "mh_mux"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "mh_types", caps: [] }
+    ]
+}

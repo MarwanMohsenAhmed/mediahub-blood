@@ -1,0 +1,444 @@
+/// Core RFC 8216 HLS (M3U8) master and media playlist parser.
+namespace mh_core
+
+/// Parsed HLS playlist: either a master multivariant playlist or a media segment playlist.
+pub enum HlsPlaylist {
+    Master { playlist: MasterPlaylist }
+    Media { playlist: MediaPlaylist }
+}
+
+/// Multivariant HLS master playlist (`#EXT-X-STREAM-INF` + `#EXT-X-MEDIA`).
+@derive(Show)
+pub struct MasterPlaylist {
+    pub variants: Vec<HlsVariant> = []
+    pub media_tracks: Vec<HlsMediaTrack> = []
+}
+
+/// Single video or muxed variant from `#EXT-X-STREAM-INF`.
+@derive(Show)
+pub struct HlsVariant {
+    pub url: str
+    pub bandwidth: u64
+    pub average_bandwidth: Option<u64> = .None
+    pub width: Option<u32> = .None
+    pub height: Option<u32> = .None
+    pub frame_rate: Option<f64> = .None
+    pub codecs: Option<str> = .None
+    pub audio_group: Option<str> = .None
+}
+
+/// Alternate rendition declared by `#EXT-X-MEDIA` (typically audio or subtitles).
+@derive(Eq, Show)
+pub struct HlsMediaTrack {
+    pub media_type: str
+    pub group_id: str
+    pub name: str
+    pub language: Option<str> = .None
+    pub url: Option<str> = .None
+    pub channels: Option<u8> = .None
+    pub is_default: bool = false
+}
+
+/// Byte range (`#EXT-X-BYTERANGE:<length>[@<offset>]`) for a single HLS segment.
+@derive(Copy, Eq, Show)
+pub struct HlsByteRange {
+    pub length: u64
+    pub offset: u64
+}
+
+/// Parsed `#EXT-X-KEY` descriptor applying to media segments / init sections.
+@derive(Eq)
+pub struct HlsKey {
+    pub method: str
+    pub uri: Option<str> = .None
+    pub iv: Option<[u8; 16]> = .None
+}
+
+/// Concrete media segment playlist (`#EXTINF` + optional `#EXT-X-MAP` + `#EXT-X-KEY`).
+pub struct MediaPlaylist {
+    pub target_duration: Option<f64> = .None
+    pub media_sequence: u64 = 0
+    pub is_endlist: bool = false
+    pub init_segment_url: Option<str> = .None
+    pub init_segment_byte_range: Option<HlsByteRange> = .None
+    pub init_segment_key: Option<HlsKey> = .None
+    pub encrypted_method: Option<str> = .None
+    pub segments: Vec<HlsSegment> = []
+}
+
+/// Single media segment inside a `MediaPlaylist`.
+pub struct HlsSegment {
+    pub url: str
+    pub duration_secs: f64
+    pub sequence: u64
+    pub byte_range: Option<HlsByteRange> = .None
+    pub encrypted_method: Option<str> = .None
+    pub key: Option<HlsKey> = .None
+}
+
+/// Strips a leading UTF-8 BOM (`0xEF 0xBB 0xBF`) if present.
+priv fn strip_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 0xef && s.byte(1) == 0xbb && s.byte(2) == 0xbf {
+        let rest: view str = s[3..]
+        rest.to_owned()
+    } else {
+        s.clone()
+    }
+}
+
+/// Parses an RFC 8216 attribute list (`KEY=VALUE,KEY2="QUOTED,VALUE"`).
+priv fn parse_attr_list(input: str) -> Map<str, str> {
+    let map: Map<str, str> = Map.new()
+    let len = input.len()
+    loop (i: u64 = 0) {
+        let j = loop (k: u64 = i) {
+            if k >= len { break k }
+            let b = input.byte(k)
+            if b == ',' || is_ascii_ws(b) { continue(k + 1) }
+            break k
+        }
+        if j >= len { break }
+        let key_end = loop (k: u64 = j) {
+            if k >= len { break k }
+            let b = input.byte(k)
+            if b == '=' || b == ',' { break k }
+            continue(k + 1)
+        }
+        if key_end >= len || input.byte(key_end) != '=' {
+            let skip = loop (k: u64 = key_end) {
+                if k >= len || input.byte(k) == ',' { break k }
+                continue(k + 1)
+            }
+            continue(skip)
+        }
+        let kv: view str = input[j..key_end]
+        let key = std.text.ascii_upper_str(kv.to_owned().trim())
+        let v_start = key_end + 1
+        let val = ""
+        let next_i: u64 = v_start
+        if v_start < len && input.byte(v_start) == '"' {
+            let q_start = v_start + 1
+            let q_end = loop (k: u64 = q_start) {
+                if k >= len || input.byte(k) == '"' { break k }
+                continue(k + 1)
+            }
+            let vv: view str = input[q_start..q_end]
+            val = vv.to_owned()
+            next_i = if q_end < len { q_end + 1 } else { q_end }
+        } else {
+            let u_end = loop (k: u64 = v_start) {
+                if k >= len || input.byte(k) == ',' { break k }
+                continue(k + 1)
+            }
+            let vv: view str = input[v_start..u_end]
+            val = vv.to_owned().trim()
+            next_i = u_end
+        }
+        if !key.is_empty() {
+            map.insert(key, val)
+        }
+        continue(next_i)
+    }
+    map
+}
+
+priv fn parse_byte_range(raw: str, default_offset: u64) -> Option<HlsByteRange> {
+    let at_opt = raw.find("@") catch { std.NotFound => std.u64.MAX }
+    let len_str = ""
+    let offset = default_offset
+    if at_opt != std.u64.MAX {
+        let lv: view str = raw[..at_opt]
+        let ov: view str = raw[(at_opt + 1)..]
+        len_str = lv.to_owned().trim()
+        let parsed_off = std.num.parse_u64(ov.to_owned().trim()) catch { _ => return .None }
+        offset = parsed_off
+    } else {
+        len_str = raw.trim()
+    }
+    let length = std.num.parse_u64(len_str) catch { _ => return .None }
+    if length == 0 { return .None }
+    .Some(HlsByteRange { length, offset })
+}
+
+priv fn parse_resolution(raw: str) -> Option<(u32, u32)> {
+    let sep = raw.find("x") catch {
+        std.NotFound => raw.find("X") catch { std.NotFound => return .None }
+    }
+    let wv: view str = raw[..sep]
+    let hv: view str = raw[(sep + 1)..]
+    let w = std.num.parse_u64(wv.to_owned().trim()) catch { _ => return .None }
+    let h = std.num.parse_u64(hv.to_owned().trim()) catch { _ => return .None }
+    if w > 65535 || h > 65535 { return .None }
+    .Some((w.to_u32(), h.to_u32()))
+}
+
+priv fn parse_iv_hex(raw: str) -> Option<[u8; 16]> {
+    let t = raw.trim()
+    let hex: str = if t.starts_with("0x") || t.starts_with("0X") {
+        let hv: view str = t[2..]
+        hv.to_owned()
+    } else {
+        return .None
+    }
+    if hex.is_empty() || hex.len() > 32 { return .None }
+    for i in 0..hex.len() {
+        if !is_hex_byte(hex.byte(i)) { return .None }
+    }
+    let pad_count = 32 - hex.len()
+    let padded = ""
+    for _ in 0..pad_count {
+        padded.push("0")
+    }
+    padded.push(hex)
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        let .Some(hi) = hex_val(padded.byte(i * 2)) else { return .None }
+        let .Some(lo) = hex_val(padded.byte(i * 2 + 1)) else { return .None }
+        out[i] = (hi << 4) | lo
+    }
+    .Some(out)
+}
+
+/// Parses an M3U8 playlist string and resolves all relative URIs against `base_url`.
+pub fn parse_m3u8(content: str, base_url: str) -> HlsPlaylist fails { mh_types.PluginError } {
+    let base = parse_url(base_url)?
+    ensure_http_scheme(base, base_url)?
+
+    let is_master = false
+    let variants: Vec<HlsVariant> = []
+    let media_tracks: Vec<HlsMediaTrack> = []
+
+    let target_duration: Option<f64> = .None
+    let media_sequence: u64 = 0
+    let next_sequence: u64 = 0
+    let is_endlist = false
+    let init_segment_url: Option<str> = .None
+    let init_segment_byte_range: Option<HlsByteRange> = .None
+    let init_segment_key: Option<HlsKey> = .None
+    let current_key_method: Option<str> = .None
+    let current_key: Option<HlsKey> = .None
+    let any_encrypted_method: Option<str> = .None
+    let segments: Vec<HlsSegment> = []
+
+    let pending_stream_inf: Option<Map<str, str>> = .None
+    let pending_extinf: Option<f64> = .None
+    let pending_byte_range: Option<HlsByteRange> = .None
+    let last_byte_range_end: u64 = 0
+
+    for raw_line in content.lines() {
+        let line = strip_bom(raw_line).trim()
+        if line.is_empty() { continue }
+        if line.starts_with("#EXT-X-MEDIA:") {
+            is_master = true
+            let rest: view str = line[13..]
+            let attrs = parse_attr_list(rest.to_owned())
+            let media_type = attrs.get_cloned("TYPE") ?? ""
+            let group_id = attrs.get_cloned("GROUP-ID") ?? ""
+            let name = attrs.get_cloned("NAME") ?? ""
+            let language = attrs.get_cloned("LANGUAGE")
+            let url: Option<str> = if attrs.get_view("URI") is .Some(uri) {
+                let resolved = resolve_relative_url(base, uri.to_owned()) catch { _ => "" }
+                if resolved.is_empty() { .None } else { .Some(resolved) }
+            } else {
+                .None
+            }
+            let channels: Option<u8> = if attrs.get_view("CHANNELS") is .Some(ch) {
+                let cs = ch.to_owned()
+                let slash = cs.find("/") catch { std.NotFound => cs.len() }
+                let first: view str = cs[..slash]
+                let n = std.num.parse_u64(first.to_owned().trim()) catch { _ => 0 }
+                if n > 0 && n <= 255 { .Some(n.to_u8()) } else { .None }
+            } else {
+                .None
+            }
+            let is_default = if attrs.get_view("DEFAULT") is .Some(d) {
+                std.text.eq_ignore_ascii_case(d.to_owned(), "YES")
+            } else {
+                false
+            }
+            media_tracks.push(HlsMediaTrack {
+                media_type
+                group_id
+                name
+                language
+                url
+                channels
+                is_default
+            })
+            continue
+        }
+        if line.starts_with("#EXT-X-STREAM-INF:") {
+            is_master = true
+            let rest: view str = line[18..]
+            pending_stream_inf = .Some(parse_attr_list(rest.to_owned()))
+            continue
+        }
+        if line.starts_with("#EXT-X-TARGETDURATION:") {
+            let rest: view str = line[22..]
+            let d = std.num.parse_f64(rest.to_owned().trim()) catch { _ => -1.0 }
+            if d >= 0.0 && d == d {
+                target_duration = .Some(d)
+            }
+            continue
+        }
+        if line.starts_with("#EXT-X-MEDIA-SEQUENCE:") {
+            let rest: view str = line[22..]
+            let seq = std.num.parse_u64(rest.to_owned().trim()) catch { _ => continue }
+            media_sequence = seq
+            next_sequence = seq
+            continue
+        }
+        if line.starts_with("#EXT-X-MAP:") {
+            let rest: view str = line[11..]
+            let attrs = parse_attr_list(rest.to_owned())
+            if attrs.get_view("URI") is .Some(uri) {
+                let resolved = resolve_relative_url(base, uri.to_owned()) catch { _ => continue }
+                init_segment_url = .Some(resolved)
+                init_segment_byte_range = if attrs.get_view("BYTERANGE") is .Some(br) {
+                    parse_byte_range(br.to_owned().trim(), 0)
+                } else {
+                    .None
+                }
+                init_segment_key = current_key.clone()
+            }
+            continue
+        }
+        if line.starts_with("#EXT-X-KEY:") {
+            let rest: view str = line[11..]
+            let attrs = parse_attr_list(rest.to_owned())
+            if attrs.get_view("METHOD") is .Some(m) {
+                let trimmed = m.to_owned().trim()
+                if trimmed.is_empty() || std.text.eq_ignore_ascii_case(trimmed, "NONE") {
+                    current_key = .None
+                    current_key_method = .None
+                } else {
+                    let uri: Option<str> = if attrs.get_view("URI") is .Some(u) {
+                        let r = resolve_relative_url(base, u.to_owned()) catch { _ => "" }
+                        if r.is_empty() { .None } else { .Some(r) }
+                    } else {
+                        .None
+                    }
+                    let iv: Option<[u8; 16]> = if attrs.get_view("IV") is .Some(iv_str) {
+                        parse_iv_hex(iv_str.to_owned())
+                    } else {
+                        .None
+                    }
+                    current_key = .Some(HlsKey { method: trimmed.clone(), uri, iv })
+                    current_key_method = .Some(trimmed)
+                }
+            }
+            continue
+        }
+        if line.starts_with("#EXT-X-BYTERANGE:") {
+            let rest: view str = line[17..]
+            if parse_byte_range(rest.to_owned().trim(), last_byte_range_end) is .Some(br) {
+                last_byte_range_end = br.offset.saturating_add(br.length)
+                pending_byte_range = .Some(br)
+            }
+            continue
+        }
+        if line == "#EXT-X-ENDLIST" {
+            is_endlist = true
+            continue
+        }
+        if line.starts_with("#EXTINF:") {
+            let rest: view str = line[8..]
+            let rs = rest.to_owned()
+            let comma = rs.find(",") catch { std.NotFound => rs.len() }
+            let dur_str: view str = rs[..comma]
+            let parsed_d = std.num.parse_f64(dur_str.to_owned().trim()) catch { _ => 0.0 }
+            let clean_d = if parsed_d >= 0.0 && parsed_d == parsed_d { parsed_d } else { 0.0 }
+            pending_extinf = .Some(clean_d)
+            continue
+        }
+        if line.starts_with("#") {
+            continue
+        }
+
+        let resolved = resolve_relative_url(base, line)?
+        if std.mem.take(mut pending_stream_inf) is .Some(attrs) {
+            let bandwidth = if attrs.get_view("BANDWIDTH") is .Some(v) {
+                std.num.parse_u64(v.to_owned()) catch { _ => 0 }
+            } else {
+                0
+            }
+            let average_bandwidth: Option<u64> = if attrs.get_view("AVERAGE-BANDWIDTH") is .Some(v) {
+                let n = std.num.parse_u64(v.to_owned()) catch { _ => 0 }
+                if n > 0 { .Some(n) } else { .None }
+            } else {
+                .None
+            }
+            let width: Option<u32> = .None
+            let height: Option<u32> = .None
+            if attrs.get_view("RESOLUTION") is .Some(r) {
+                if parse_resolution(r.to_owned()) is .Some((w, h)) {
+                    width = .Some(w)
+                    height = .Some(h)
+                }
+            }
+            let frame_rate: Option<f64> = if attrs.get_view("FRAME-RATE") is .Some(v) {
+                let f = std.num.parse_f64(v.to_owned()) catch { _ => 0.0 }
+                if f > 0.0 && f == f { .Some(f) } else { .None }
+            } else {
+                .None
+            }
+            let codecs = attrs.get_cloned("CODECS")
+            let audio_group = attrs.get_cloned("AUDIO")
+            variants.push(HlsVariant {
+                url: resolved
+                bandwidth
+                average_bandwidth
+                width
+                height
+                frame_rate
+                codecs
+                audio_group
+            })
+        } else if std.mem.take(mut pending_extinf) is .Some(dur) {
+            let seg_method = current_key_method.clone()
+            if any_encrypted_method.is_none() && seg_method.is_some() {
+                any_encrypted_method = seg_method.clone()
+            }
+            let byte_range = std.mem.take(mut pending_byte_range)
+            segments.push(HlsSegment {
+                url: resolved
+                duration_secs: dur
+                sequence: next_sequence
+                byte_range
+                encrypted_method: seg_method
+                key: current_key.clone()
+            })
+            next_sequence = next_sequence.saturating_add(1)
+        }
+    }
+
+    if is_master {
+        if variants.is_empty() && media_tracks.is_empty() {
+            fail mh_types.PluginError.Parse {
+                context: "parse HLS master playlist"
+                message: "master playlist contained no variants or media tracks"
+            }
+        }
+        return HlsPlaylist.Master {
+            playlist: MasterPlaylist { variants, media_tracks }
+        }
+    }
+    if segments.is_empty() {
+        fail mh_types.PluginError.Parse {
+            context: "parse HLS media playlist"
+            message: "media playlist contained zero segments"
+        }
+    }
+    HlsPlaylist.Media {
+        playlist: MediaPlaylist {
+            target_duration
+            media_sequence
+            is_endlist
+            init_segment_url
+            init_segment_byte_range
+            init_segment_key
+            encrypted_method: any_encrypted_method
+            segments
+        }
+    }
+}

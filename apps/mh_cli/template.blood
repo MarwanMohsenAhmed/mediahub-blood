@@ -1,0 +1,215 @@
+/// Output templates (`%(title)s [%(id)s].%(ext)s`), `--print`, and filename sanitization.
+namespace mh_cli
+
+@derive(Eq, Show, Default)
+pub struct TemplateContext {
+    pub id: str = ""
+    pub title: str = ""
+    pub ext: str = ""
+    pub uploader: Option<str> = .None
+    pub channel_id: Option<str> = .None
+    pub upload_date: Option<str> = .None
+    pub duration: Option<u64> = .None
+    pub width: Option<u32> = .None
+    pub height: Option<u32> = .None
+    pub fps: Option<f64> = .None
+    pub format_id: Option<str> = .None
+    pub webpage_url: Option<str> = .None
+    pub extractor: str = "youtube"
+    pub extractor_key: str = "Youtube"
+    pub playlist_index: Option<u64> = .None
+    pub playlist_title: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct FilenameOptions {
+    pub restrict_filenames: bool = false
+    pub windows_filenames: bool = false
+    pub trim_filenames: Option<u64> = .None
+}
+
+priv fn format_duration_string(secs: u64) -> str {
+    let h = secs / 3600
+    let m = (secs % 3600) / 60
+    let s = secs % 60
+    let ss = if s < 10 { "0$s" } else { "$s" }
+    if h > 0 {
+        let ms = if m < 10 { "0$m" } else { "$m" }
+        "$h:$ms:$ss"
+    } else {
+        "$m:$ss"
+    }
+}
+
+priv fn digits_only(raw: str) -> str {
+    let out = ""
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b >= '0' && b <= '9' {
+            let s = std.text.from_scalar(b.to_u32())
+            out.push(s)
+        }
+    }
+    if out.len() >= 8 {
+        let v: view str = out[..8]
+        v.to_owned()
+    } else {
+        out
+    }
+}
+
+pub fn TemplateContext.lookup(ctx: TemplateContext, field: str) -> str {
+    match field {
+        "id" => if ctx.id.is_empty() { "NA" } else { ctx.id.clone() }
+        "title" => if ctx.title.is_empty() { "NA" } else { ctx.title.clone() }
+        "ext" => if ctx.ext.is_empty() { "NA" } else { ctx.ext.clone() }
+        "uploader" | "channel" | "creator" | "channel_name" => ctx.uploader.clone() ?? "NA"
+        "channel_id" => ctx.channel_id.clone() ?? "NA"
+        "upload_date" => if ctx.upload_date is .Some(d) {
+            let dg = digits_only(d)
+            if dg.is_empty() { "NA" } else { dg }
+        } else { "NA" }
+        "duration" => if ctx.duration is .Some(d) { "$d" } else { "NA" }
+        "duration_string" => if ctx.duration is .Some(d) { format_duration_string(d) } else { "NA" }
+        "width" => if ctx.width is .Some(w) { "$w" } else { "NA" }
+        "height" => if ctx.height is .Some(h) { "$h" } else { "NA" }
+        "resolution" => match (ctx.width, ctx.height) {
+            (.Some(w), .Some(h)) => "${w}x$h"
+            (.None, .Some(h)) => "?x$h"
+            _ => "NA"
+        }
+        "fps" => if ctx.fps is .Some(f) { "${f.round().to_u64()}" } else { "NA" }
+        "format_id" | "format" => ctx.format_id.clone() ?? "NA"
+        "webpage_url" => ctx.webpage_url.clone() ?? "NA"
+        "extractor" => ctx.extractor.clone()
+        "extractor_key" => ctx.extractor_key.clone()
+        "playlist_index" => if ctx.playlist_index is .Some(i) { "$i" } else { "NA" }
+        "playlist_title" => ctx.playlist_title.clone() ?? "NA"
+        _ => "NA"
+    }
+}
+
+priv fn sanitize_segment(raw: str, opts: FilenameOptions) -> str {
+    let out = ""
+    for ch in raw.chars() {
+        let cp: u32 = ch
+        if cp < 0x20 || cp == 0x7f { continue }
+        if cp == '/' || cp == '\\' { out.push("_"); continue }
+        if opts.windows_filenames && (cp == '<' || cp == '>' || cp == ':' || cp == '"' || cp == '|' || cp == '?' || cp == '*') {
+            out.push("_"); continue
+        }
+        if opts.restrict_filenames {
+            let ok = (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')
+                || (cp >= '0' && cp <= '9') || cp == '.' || cp == '_' || cp == '-'
+            if !ok { out.push("_"); continue }
+        }
+        out.push_char(ch)
+    }
+    while out.ends_with(" ") || out.ends_with(".") {
+        let s: view str = out[..(out.len() - 1)]
+        out = s.to_owned()
+    }
+    if out.is_empty() { "_" } else { out }
+}
+
+pub fn apply_name_options(stem: str, opts: FilenameOptions) -> str {
+    let s = sanitize_segment(stem, opts)
+    if opts.trim_filenames is .Some(max_chars) {
+        if max_chars > 0 {
+            let trimmed = ""
+            let n: u64 = 0
+            for ch in s.chars() {
+                if n >= max_chars { break }
+                trimmed.push_char(ch)
+                n += 1
+            }
+            while trimmed.ends_with(" ") || trimmed.ends_with(".") {
+                let sv: view str = trimmed[..(trimmed.len() - 1)]
+                trimmed = sv.to_owned()
+            }
+            s = if trimmed.is_empty() { "_" } else { trimmed }
+        }
+    }
+    mh_dl.sanitize_filename(s)
+}
+
+/// Renders a template string (unsanitized for `--print`, sanitized for `-o`).
+pub fn render_template(tmpl: str, ctx: TemplateContext, sanitize: bool, opts: FilenameOptions) -> str {
+    let out = ""
+    let len = tmpl.len()
+    loop (i: u64 = 0) {
+        if i >= len { break }
+        if tmpl.byte(i) == '%' && i + 1 < len {
+            if tmpl.byte(i + 1) == '%' {
+                out.push("%")
+                continue(i + 2)
+            }
+            if tmpl.byte(i + 1) == '(' {
+                let close = tmpl.find_from(")", i + 2) catch { std.NotFound => std.u64.MAX }
+                if close != std.u64.MAX {
+                    let fv: view str = tmpl[(i + 2)..close]
+                    let val = ctx.lookup(fv.to_owned())
+                    out.push(if sanitize { sanitize_segment(val, opts) } else { val })
+                    let next_i = close + 1
+                    if next_i < len && (tmpl.byte(next_i) == 's' || tmpl.byte(next_i) == 'd') {
+                        next_i += 1
+                    }
+                    continue(next_i)
+                }
+            }
+        }
+        let ch = std.text.decode_char(tmpl, i)
+        out.push_char(ch.c)
+        continue(i + ch.len)
+    }
+    out
+}
+
+/// Resolves an `-o` template into `(dir, stem)` while blocking path traversal (`..`).
+/// Explicit leading Windows drive prefixes (`C:\...`) or POSIX roots (`/...`) in `tmpl`
+/// are preserved; rendered `%(...)s` values remain strictly sanitized.
+pub fn resolve_output_template(
+    tmpl: str
+    ctx: TemplateContext
+    opts: FilenameOptions
+) -> (str, str) fails { mh_types.PluginError } {
+    let raw_norm = tmpl.replace("\\", "/")
+    let has_win_drive = raw_norm.len() >= 3
+        && raw_norm.byte(1) == ':'
+        && raw_norm.byte(2) == '/'
+        && ((raw_norm.byte(0) >= 'A' && raw_norm.byte(0) <= 'Z') || (raw_norm.byte(0) >= 'a' && raw_norm.byte(0) <= 'z'))
+    let has_posix_root = !has_win_drive && raw_norm.starts_with("/")
+    let rendered = render_template(tmpl, ctx, true, opts)
+    let norm = rendered.replace("\\", "/")
+    let parts = norm.split("/")
+    let safe_parts: Vec<str> = []
+    let idx: u64 = 0
+    for p in parts {
+        let is_drive = has_win_drive && idx == 0 && p.len() == 2 && p.byte(1) == ':'
+        idx += 1
+        if p.is_empty() || p == "." { continue }
+        if p == ".." || (!is_drive && p.contains(":")) {
+            fail mh_types.PluginError.InvalidUrl { message: "output template contains unsafe path component '$p'" }
+        }
+        safe_parts.push(p.clone())
+    }
+    if safe_parts.is_empty() {
+        return (".", "media")
+    }
+    let last_idx = safe_parts.len() - 1
+    let fname = safe_parts[last_idx].clone()
+    let ext_suffix = ".${ctx.ext}"
+    if !ctx.ext.is_empty() && fname.ends_with(ext_suffix) {
+        let sv: view str = fname[..(fname.len() - ext_suffix.len())]
+        fname = sv.to_owned()
+    }
+    let stem = apply_name_options(fname, opts)
+    if last_idx == 0 {
+        let dir = if has_posix_root { "/" } else { "." }
+        (dir, stem)
+    } else {
+        let joined = std.text.join(safe_parts.view_of()[..last_idx].to_vec(), "/")
+        let dir = if has_posix_root { "/$joined" } else if has_win_drive && last_idx == 1 { "$joined/" } else { joined }
+        (dir, stem)
+    }
+}

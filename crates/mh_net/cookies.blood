@@ -1,0 +1,154 @@
+/// Netscape `cookies.txt` parser and lightweight domain/path/expiry/secure matcher.
+namespace mh_net
+
+@derive(Eq, Show)
+pub struct CookieEntry {
+    pub domain: str
+    pub include_subdomains: bool
+    pub path: str
+    pub secure: bool
+    pub expires: u64
+    pub name: str
+    pub value: str
+}
+
+/// Read-only cookie store loaded from a Netscape `cookies.txt` file or browser profile.
+@derive(Eq, Show, Default)
+pub struct CookieJar {
+    pub entries: Vec<CookieEntry> = []
+}
+
+pub fn CookieJar.empty() -> CookieJar {
+    CookieJar { entries: [] }
+}
+
+pub fn CookieJar.len(jar: CookieJar) -> u64 {
+    jar.entries.len()
+}
+
+pub fn CookieJar.is_empty(jar: CookieJar) -> bool {
+    jar.entries.is_empty()
+}
+
+priv fn is_valid_cookie_part(s: str, is_name: bool) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f || b == ';' { return false }
+        if is_name && (b == '=' || b == ' ' || b == '\t') { return false }
+    }
+    true
+}
+
+/// Parses cookies from Netscape `cookies.txt` content.
+/// Supports `#HttpOnly_` prefixes; rejects malformed secure columns and negative/non-numeric expiries.
+pub fn CookieJar.from_netscape_str(content: str) -> CookieJar {
+    let entries: Vec<CookieEntry> = []
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() { continue }
+        let line: str = if trimmed.starts_with("#HttpOnly_") {
+            let rest: view str = trimmed[10..]
+            rest.to_owned()
+        } else if trimmed.starts_with("#") {
+            continue
+        } else {
+            trimmed.clone()
+        }
+        let fields = line.split("\t")
+        if fields.len() < 7 { continue }
+        let raw_domain = fields[0].trim()
+        let include_subdomains = std.text.eq_ignore_ascii_case(fields[1].trim(), "TRUE") || raw_domain.starts_with(".")
+        let domain = mh_core.normalize_domain(raw_domain)
+        let path = fields[2].trim()
+        let sec_raw = fields[3].trim()
+        let secure: bool = if std.text.eq_ignore_ascii_case(sec_raw, "TRUE") {
+            true
+        } else if std.text.eq_ignore_ascii_case(sec_raw, "FALSE") {
+            false
+        } else {
+            continue
+        }
+        let exp_raw = fields[4].trim()
+        if exp_raw.starts_with("-") { continue }
+        let expires = std.num.parse_u64(exp_raw) catch { _ => continue }
+        let name = fields[5].trim()
+        let value = fields[6].trim()
+        if domain.is_empty() || name.is_empty()
+            || !is_valid_cookie_part(name, true)
+            || !is_valid_cookie_part(value, false)
+        {
+            continue
+        }
+        entries.push(CookieEntry {
+            domain
+            include_subdomains
+            path
+            secure
+            expires
+            name
+            value
+        })
+    }
+    CookieJar { entries }
+}
+
+pub fn CookieJar.from_netscape_file(path: str) -> CookieJar needs { std.sys.Fs } fails { mh_types.PluginError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => fail mh_types.PluginError.Other { message: "failed to read cookie file '$path'" }
+    }
+    CookieJar.from_netscape_str(text)
+}
+
+priv fn is_ip_literal(host: str) -> bool {
+    if host.starts_with("[") { return true }
+    let dots: u64 = 0
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if b == '.' { dots += 1 }
+        else if !(b >= '0' && b <= '9') { return false }
+    }
+    dots == 3
+}
+
+priv fn domain_matches(host: str, cookie_domain: str, include_subdomains: bool) -> bool {
+    if host == cookie_domain { return true }
+    if include_subdomains
+        && !is_ip_literal(host)
+        && !is_ip_literal(cookie_domain)
+        && host.ends_with(cookie_domain)
+        && host.len() > cookie_domain.len()
+    {
+        let dot_pos = host.len() - cookie_domain.len() - 1
+        return host.byte(dot_pos) == '.'
+    }
+    false
+}
+
+priv fn path_matches(req_path: str, cookie_path: str) -> bool {
+    if cookie_path.is_empty() || cookie_path == "/" { return true }
+    if req_path == cookie_path { return true }
+    if req_path.starts_with(cookie_path) {
+        if cookie_path.ends_with("/") { return true }
+        if req_path.len() > cookie_path.len() {
+            return req_path.byte(cookie_path.len()) == '/'
+        }
+    }
+    false
+}
+
+/// Builds a `Cookie` header string for `raw_url` at Unix epoch `now_secs`.
+pub fn CookieJar.header_for_url_at(jar: CookieJar, raw_url: str, now_secs: u64) -> Option<str> {
+    if jar.entries.is_empty() { return .None }
+    let parsed = mh_core.parse_url(raw_url) catch { _ => return .None }
+    let host = std.text.ascii_lower_str(parsed.host)
+    let is_https = parsed.scheme == "https"
+    let pairs: Vec<str> = []
+    for c in jar.entries {
+        if c.expires != 0 && c.expires <= now_secs { continue }
+        if c.secure && !is_https { continue }
+        if !domain_matches(host, c.domain, c.include_subdomains) { continue }
+        if !path_matches(parsed.path, c.path) { continue }
+        pairs.push("${c.name}=${c.value}")
+    }
+    if pairs.is_empty() { .None } else { .Some(std.text.join(pairs, "; ")) }
+}

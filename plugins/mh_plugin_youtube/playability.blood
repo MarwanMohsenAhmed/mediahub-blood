@@ -1,0 +1,104 @@
+/// Playability status classification and client-fallback error precedence.
+namespace mh_plugin_youtube
+
+priv fn is_age_gate_reason(lower: str) -> bool {
+    lower.contains("confirm your age")
+        || lower.contains("age-restricted")
+        || lower.contains("age restricted")
+        || lower.contains("inappropriate for some users")
+}
+
+priv fn is_bot_check_reason(lower: str) -> bool {
+    lower.contains("not a bot")
+        || lower.contains("confirm you're not")
+        || lower.contains("confirm you\u{2019}re not")
+}
+
+pub fn error_precedence(err: mh_types.PluginError) -> u8 {
+    match err {
+        .AgeRestricted(_) | .GeoRestricted(_) | .LiveStreamOffline(_) => 6
+        .PoTokenRequired { .. } | .DecipherRequired { .. } | .SabrRequired { .. } => 5
+        .AuthRequired(_) => 4
+        .NotFound(_) => 3
+        .RateLimited { .. } => 2
+        .Unavailable { .. } => 1
+        _ => 0
+    }
+}
+
+pub fn pick_higher_precedence_error(
+    current: Option<mh_types.PluginError>
+    candidate: mh_types.PluginError
+) -> mh_types.PluginError {
+    let .Some(prev) = current else { return candidate.clone() }
+    if error_precedence(candidate) > error_precedence(prev) { candidate.clone() } else { prev.clone() }
+}
+
+pub fn classify_playability(root: std.json.Value, client: InnerTubeClient) fails { mh_types.PluginError } {
+    let status = walk_str(root, ["playabilityStatus", "status"]) ?? "UNKNOWN"
+    if status == "OK" { return }
+
+    let reason = walk_str(root, ["playabilityStatus", "reason"])
+        ?? walk_text(root, ["playabilityStatus", "errorScreen", "playerErrorMessageRenderer", "reason"])
+        ?? walk_text(root, ["playabilityStatus", "errorScreen", "playerErrorMessageRenderer", "subreason"])
+        ?? "unknown upstream playability error"
+    let lower = std.text.ascii_lower_str(reason)
+
+    let has_legacy_age_gate = match walk_json(root, ["playabilityStatus", "desktopLegacyAgeGateReason"]) {
+        .None => false
+        .Some(.Null) => false
+        .Some(.Bool(b)) => b
+        .Some(.Number(n)) => {
+            let f = std.num.parse_f64(n.text) catch { _ => 0.0 }
+            f != 0.0
+        }
+        .Some(.Str(s)) => {
+            let t = s.trim()
+            !t.is_empty() && t != "0"
+        }
+        _ => true
+    }
+
+    if has_legacy_age_gate
+        || status == "AGE_CHECK_REQUIRED"
+        || status == "AGE_VERIFICATION_REQUIRED"
+        || is_age_gate_reason(lower)
+    {
+        fail mh_types.PluginError.AgeRestricted { message: reason }
+    }
+
+    match status {
+        "LIVE_STREAM_OFFLINE" => fail mh_types.PluginError.LiveStreamOffline { message: reason }
+        "LOGIN_REQUIRED" => {
+            if is_bot_check_reason(lower) {
+                fail mh_types.PluginError.PoTokenRequired { client: client.name.clone(), detail: reason }
+            }
+            fail mh_types.PluginError.AuthRequired { message: reason }
+        }
+        "UNPLAYABLE" => {
+            if lower.contains("country") || lower.contains("region") {
+                fail mh_types.PluginError.GeoRestricted { message: reason }
+            }
+            if lower.contains("private") || lower.contains("members-only") {
+                fail mh_types.PluginError.AuthRequired { message: reason }
+            }
+            if lower.contains("has been removed") || lower.contains("terminated") {
+                fail mh_types.PluginError.NotFound { message: reason }
+            }
+            fail mh_types.PluginError.Unavailable { reason }
+        }
+        "ERROR" => {
+            if lower.contains("country") || lower.contains("region") {
+                fail mh_types.PluginError.GeoRestricted { message: reason }
+            }
+            if lower.contains("private") {
+                fail mh_types.PluginError.AuthRequired { message: reason }
+            }
+            if lower.contains("removed") || lower.contains("unavailable") || lower.contains("not available") {
+                fail mh_types.PluginError.NotFound { message: reason }
+            }
+            fail mh_types.PluginError.Unavailable { reason }
+        }
+        other => fail mh_types.PluginError.Unavailable { reason: "$other: $reason" }
+    }
+}

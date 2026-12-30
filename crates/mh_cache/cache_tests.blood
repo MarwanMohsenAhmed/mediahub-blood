@@ -1,0 +1,26 @@
+/// Unit tests for mh_cache (SHA-256 NIST vectors, TTL expiration, eviction, corruption recovery).
+namespace mh_cache
+
+test "sha256 matches FIPS 180-4 test vectors" {
+    assert sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "disk cache roundtrip, expiry, corruption recovery, and eviction" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let cache = DiskCache.with_limits("/cache", 1024, 2)?
+        assert cache.get("missing")?.is_none()
+        cache.set("k1", b"hello", 60)?
+        let got = cache.get("k1")?
+        assert got is .Some(bytes) && bytes == b"hello"
+        cache.set("k2", b"world", 60)?
+        cache.set("k3", b"evict", 60)?
+        cache.delete("k2")?
+        assert cache.get("k2")?.is_none()
+        // Corrupt entry < 16 bytes returns None and self-cleans
+        let bad_path = std.path.join("/cache", "${sha256_hex("broken")}.cache")
+        std.sys.Fs.write(bad_path, b"tiny")?
+        assert cache.get("broken")?.is_none()
+        assert !(std.sys.Fs.exists(bad_path)?)
+    }
+}

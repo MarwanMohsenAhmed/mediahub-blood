@@ -1,0 +1,5 @@
+/// Shared domain types, plugin/host service contracts, manifests, and typed errors for MediaHub.
+Package {
+    name: "mh_types"
+    caps: []
+}

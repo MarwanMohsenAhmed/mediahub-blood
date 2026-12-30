@@ -1,0 +1,182 @@
+/// Strongly typed errors shared across plugins, networking, caching, downloading, and CLI.
+namespace mh_types
+
+/// Structured, exhaustive error type matching mediahub-rs `PluginError`.
+@derive(Eq, Show)
+pub enum PluginError {
+    InvalidUrl { message: str }
+    UnsupportedDomain { domain: str }
+    Network {
+        message: str
+        status: Option<u16> = .None
+        retryable: bool = false
+    }
+    RateLimited { retry_after_secs: Option<u64> = .None }
+    Parse { context: str, message: str }
+    NotFound { message: str }
+    GeoRestricted { message: str }
+    AuthRequired { message: str }
+    AgeRestricted { message: str }
+    LiveStreamOffline { message: str }
+    Unavailable { reason: str }
+    DecipherRequired { client: str, detail: str }
+    PoTokenRequired { client: str, detail: str }
+    SabrRequired { client: str, detail: str }
+    AllClientsFailed { reasons: Vec<str> }
+    CorruptDownload { reason: str }
+    DiskLimit { reason: str }
+    Cache { message: str }
+    Io { message: str, os_code: Option<i32> = .None }
+    MissingDep { dep: str, message: str }
+    Other { message: str }
+}
+
+/// Returns true when a fallback client profile should be tried instead of aborting.
+/// Offline/DNS/dead-proxy failures (`Network { status: .None }`) and disk limits abort immediately.
+pub fn PluginError.should_try_next_client(err: PluginError) -> bool {
+    match err {
+        .DecipherRequired { .. } => true
+        .PoTokenRequired { .. } => true
+        .SabrRequired { .. } => true
+        .AuthRequired(_) => true
+        .AgeRestricted(_) => true
+        .Unavailable { .. } => true
+        .Network { status, .. } => status.is_some()
+        .RateLimited { .. } => true
+        _ => false
+    }
+}
+
+/// Returns true when an error represents disk full, quota exhaustion, or file-size limit.
+pub fn is_disk_limit_message(msg: str) -> bool {
+    let lower = std.text.ascii_lower_str(msg)
+    lower.contains("file too large")
+        || lower.contains("no space left")
+        || lower.contains("disk quota")
+        || lower.contains("not enough space")
+        || lower.contains("efbig")
+        || lower.contains("enospc")
+        || lower.contains("edquot")
+}
+
+/// Checks platform-specific OS error codes for disk-limit conditions without cross-OS collisions.
+pub fn is_disk_limit_os_code(code: i32) -> bool {
+    match std.os.target() {
+        .Windows => code == 39 || code == 112
+        .MacOs => code == 27 || code == 28 || code == 69
+        .Linux => code == 27 || code == 28 || code == 122
+        .Wasm => false
+    }
+}
+
+/// Promotes OS disk-full / EFBIG / EDQUOT errors into `PluginError.DiskLimit`.
+pub fn classify_io_error(message: str, os_code: Option<i32>) -> PluginError {
+    let by_code = if os_code is .Some(c) { is_disk_limit_os_code(c) } else { false }
+    if by_code || is_disk_limit_message(message) {
+        PluginError.DiskLimit { reason: message.clone() }
+    } else {
+        PluginError.Io { message: message.clone(), os_code }
+    }
+}
+
+/// Returns a short human-readable message for any `PluginError`.
+pub fn PluginError.summary(err: PluginError) -> str {
+    match err {
+        .InvalidUrl(m) => "invalid URL: $m"
+        .UnsupportedDomain(d) => "unsupported domain: $d"
+        .Network { message, status, .. } => {
+            if status is .Some(code) {
+                "network error (status $code): $message"
+            } else {
+                "network error: $message"
+            }
+        }
+        .RateLimited { retry_after_secs } => {
+            if retry_after_secs is .Some(secs) {
+                "rate limited by upstream (retry after ${secs}s)"
+            } else {
+                "rate limited by upstream"
+            }
+        }
+        .Parse { context, message } => "parse error in $context: $message"
+        .NotFound(m) => "not found: $m"
+        .GeoRestricted(m) => "geo-restricted: $m"
+        .AuthRequired(m) => "authentication required: $m"
+        .AgeRestricted(m) => "age-restricted: $m"
+        .LiveStreamOffline(m) => "live stream offline: $m"
+        .Unavailable { reason } => "media unavailable: $reason"
+        .DecipherRequired { client, detail } => "decipher required for client '$client': $detail"
+        .PoTokenRequired { client, detail } => "PO token required for client '$client': $detail"
+        .SabrRequired { client, detail } => "SABR streaming required for client '$client': $detail"
+        .AllClientsFailed(reasons) => "all client profiles failed: ${std.text.join(reasons, "; ")}"
+        .CorruptDownload { reason } => "corrupt or incomplete download: $reason"
+        .DiskLimit { reason } => "disk or file-size limit exceeded: $reason"
+        .Cache(m) => "cache error: $m"
+        .Io { message, .. } => "I/O error: $message"
+        .MissingDep { dep, message } => "missing dependency '$dep': $message"
+        .Other(m) => m.clone()
+    }
+}
+
+/// Stable error code identifier matching mediahub-rs CLI JSON error output.
+pub fn PluginError.code(err: PluginError) -> str {
+    match err {
+        .InvalidUrl(_) => "INVALID_URL"
+        .UnsupportedDomain(_) => "UNSUPPORTED_DOMAIN"
+        .Network { .. } => "NETWORK_ERROR"
+        .RateLimited { .. } => "RATE_LIMITED"
+        .Parse { .. } => "PARSE_ERROR"
+        .NotFound(_) => "NOT_FOUND"
+        .GeoRestricted(_) => "GEO_RESTRICTED"
+        .AuthRequired(_) => "AUTH_REQUIRED"
+        .AgeRestricted(_) => "AGE_RESTRICTED"
+        .LiveStreamOffline(_) => "LIVE_OFFLINE"
+        .Unavailable { .. } => "MEDIA_UNAVAILABLE"
+        .DecipherRequired { .. } => "DECIPHER_REQUIRED"
+        .PoTokenRequired { .. } => "PO_TOKEN_REQUIRED"
+        .SabrRequired { .. } => "SABR_REQUIRED"
+        .AllClientsFailed(_) => "ALL_CLIENTS_FAILED"
+        .CorruptDownload { .. } => "CORRUPT_DOWNLOAD"
+        .DiskLimit { .. } => "DISK_LIMIT"
+        .Cache(_) => "CACHE_ERROR"
+        .Io { .. } => "IO_ERROR"
+        .MissingDep { .. } => "MISSING_FFMPEG"
+        .Other(_) => "ERROR"
+    }
+}
+
+/// Stable process exit code matching mediahub-rs (`0..=6`).
+pub fn PluginError.exit_code(err: PluginError) -> u8 {
+    match err {
+        .InvalidUrl(_) | .UnsupportedDomain(_) => 2
+        .RateLimited { .. } | .Network { .. } | .AllClientsFailed(_) | .CorruptDownload { .. } => 3
+        .AuthRequired(_)
+        | .AgeRestricted(_)
+        | .GeoRestricted(_)
+        | .LiveStreamOffline(_)
+        | .NotFound(_)
+        | .Unavailable { .. }
+        | .PoTokenRequired { .. }
+        | .DecipherRequired { .. }
+        | .SabrRequired { .. } => 4
+        .DiskLimit { .. } => 5
+        .MissingDep { .. } => 6
+        .Parse { .. } | .Cache(_) | .Io { .. } | .Other(_) => 1
+    }
+}
+
+/// User-facing remediation hint for structured CLI errors.
+pub fn PluginError.hint(err: PluginError) -> Option<str> {
+    match err {
+        .AgeRestricted(_) => .Some("Supply signed-in cookies via --cookies cookies.txt or --cookies-from-browser firefox.")
+        .AuthRequired(_) => .Some("This media requires authentication. Pass --cookies cookies.txt or --cookies-from-browser.")
+        .PoTokenRequired { .. } => .Some("YouTube requested a Proof-of-Origin token on this IP. Provide --po-token or --po-token-url (bgutil HTTP).")
+        .DecipherRequired { .. } => .Some("All JS-less direct-URL clients returned ciphered streams. Try updating clients_matrix.json or retrying later.")
+        .SabrRequired { .. } => .Some("Upstream returned SABR-only streaming URLs, which are not supported yet.")
+        .RateLimited { .. } => .Some("Upstream is rate limiting this IP. Wait briefly, add --sleep-interval, or use --proxy.")
+        .DiskLimit { .. } => .Some("Free up storage space, switch to a lower resolution (e.g. 720p or 480p), or target a filesystem supporting files > 4 GiB.")
+        .MissingDep { .. } => .Some("Install ffmpeg and ensure it is on PATH, or pass --ffmpeg <path>.")
+        .Network { status: .None, .. } => .Some("Check your internet connection, DNS settings, or --proxy configuration.")
+        _ => .None
+    }
+}

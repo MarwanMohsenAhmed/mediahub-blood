@@ -1,0 +1,102 @@
+/// CLI JSON output envelopes, error formatting, and rate-limit parsing.
+namespace mh_cli
+
+@derive(std.Json, Eq, Show)
+pub struct ErrorBody {
+    pub code: str
+    pub message: str
+    pub hint: Option<str> = .None
+    pub exit_code: u8
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ErrorEnvelope {
+    pub error: ErrorBody
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SingleDownloadOutcome {
+    pub id: str
+    pub title: str
+    pub status: str
+    pub path: Option<str> = .None
+    pub bytes: u64 = 0
+    pub format_ids: Vec<str> = []
+    pub subtitles: Vec<str> = []
+    pub embedded_subs: u64 = 0
+    pub embedded_chapters: u64 = 0
+    pub warnings: Vec<str> = []
+    pub error: Option<str> = .None
+    pub info_json: Option<str> = .None
+    pub thumbnail: Option<str> = .None
+    pub description: Option<str> = .None
+}
+
+pub fn emit_error(err: mh_types.PluginError, json_mode: bool) -> u8 needs { std.sys.Stdio } {
+    let code = err.exit_code()
+    if json_mode {
+        let env = ErrorEnvelope {
+            error: ErrorBody {
+                code: err.code()
+                message: err.summary()
+                hint: err.hint()
+                exit_code: code
+            }
+        }
+        std.sys.Stdio.eprintln(std.json.encode(env))
+    } else {
+        std.sys.Stdio.eprintln("error [${err.code()}]: ${err.summary()}")
+        if err.hint() is .Some(h) {
+            std.sys.Stdio.eprintln("hint: $h")
+        }
+    }
+    code
+}
+
+/// Parses `--limit-rate` (e.g. `500K`, `2M`, `1G`, `102400`) using 1024-based suffixes.
+pub fn parse_rate_limit(spec: str) -> u64 fails { mh_types.PluginError } {
+    let t = spec.trim()
+    if t.is_empty() {
+        fail mh_types.PluginError.InvalidUrl { message: "empty --limit-rate value" }
+    }
+    let mult: u64 = 1
+    let body = t.clone()
+    let last = t.byte(t.len() - 1)
+    if last == 'k' || last == 'K' {
+        mult = 1024
+        let v: view str = t[..(t.len() - 1)]; body = v.to_owned()
+    } else if last == 'm' || last == 'M' {
+        mult = 1024 * 1024
+        let v: view str = t[..(t.len() - 1)]; body = v.to_owned()
+    } else if last == 'g' || last == 'G' {
+        mult = 1024 * 1024 * 1024
+        let v: view str = t[..(t.len() - 1)]; body = v.to_owned()
+    }
+    let n = std.num.parse_f64(body.trim()) catch {
+        _ => fail mh_types.PluginError.InvalidUrl { message: "invalid --limit-rate '$spec'" }
+    }
+    if !(n > 0.0) || n != n {
+        fail mh_types.PluginError.InvalidUrl { message: "--limit-rate must be positive (got '$spec')" }
+    }
+    (n * mult.to_f64()).round().to_u64()
+}
+
+pub fn pick_largest_thumbnail(thumbs: [mh_types.Thumbnail]) -> Option<mh_types.Thumbnail> {
+    let best: Option<mh_types.Thumbnail> = .None
+    let best_area: u64 = 0
+    for t in thumbs {
+        let area = (t.width ?? 0).to_u64() * (t.height ?? 0).to_u64()
+        if best.is_none() || area >= best_area {
+            best = .Some(t.clone())
+            best_area = area
+        }
+    }
+    best
+}
+
+pub fn thumbnail_ext(url: str) -> str {
+    let l = std.text.ascii_lower_str(url)
+    if l.contains(".webp") { "webp" }
+    else if l.contains(".png") { "png" }
+    else { "jpg" }
+}

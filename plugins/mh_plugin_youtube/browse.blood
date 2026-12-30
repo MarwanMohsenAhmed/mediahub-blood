@@ -1,0 +1,161 @@
+/// InnerTube `/youtubei/v1/browse` for channels and playlists with continuation pagination.
+namespace mh_plugin_youtube
+
+priv fn parse_playlist_video(pv: std.json.Value) -> Option<mh_types.MediaCard> {
+    let .Some(id) = walk_str(pv, ["videoId"]) else { return .None }
+    let thumbs: Vec<mh_types.Thumbnail> = if pv.get_view("thumbnail") is .Some(t) { extract_thumbnails(t.to_owned()) } else { [] }
+    .Some(mh_types.MediaCard {
+        id
+        plugin_id: "youtube"
+        kind: .Video
+        url: "https://www.youtube.com/watch?v=$id"
+        title: walk_text(pv, ["title"]) ?? id.clone()
+        channel_name: walk_text(pv, ["shortBylineText"])
+        duration_text: walk_text(pv, ["lengthText"])
+        thumbnails: thumbs
+    })
+}
+
+priv fn parse_grid_video(gv: std.json.Value) -> Option<mh_types.MediaCard> {
+    let .Some(id) = walk_str(gv, ["videoId"]) else { return .None }
+    let thumbs: Vec<mh_types.Thumbnail> = if gv.get_view("thumbnail") is .Some(t) { extract_thumbnails(t.to_owned()) } else { [] }
+    .Some(mh_types.MediaCard {
+        id
+        plugin_id: "youtube"
+        kind: .Video
+        url: "https://www.youtube.com/watch?v=$id"
+        title: walk_text(gv, ["title"]) ?? id.clone()
+        subtitle: walk_text(gv, ["publishedTimeText"])
+        view_count_text: walk_text(gv, ["shortViewCountText"])
+        thumbnails: thumbs
+    })
+}
+
+priv fn collect_browse_items(entries: [std.json.Value], mut out: Vec<mh_types.MediaCard>, mut cont: Option<str>) {
+    for entry in entries {
+        let ev = entry.clone()
+        if cont.is_none() {
+            if extract_continuation_token(ev) is .Some(tok) { cont = .Some(tok) }
+        }
+        if walk_json(ev, ["richItemRenderer", "content"]) is .Some(c) {
+            if parse_renderer_card(c.to_owned()) is .Some(card) { out.push(card); continue }
+        }
+        if ev.get_view("playlistVideoRenderer") is .Some(pv) {
+            if parse_playlist_video(pv.to_owned()) is .Some(card) { out.push(card); continue }
+        }
+        if ev.get_view("gridVideoRenderer") is .Some(gv) {
+            if parse_grid_video(gv.to_owned()) is .Some(card) { out.push(card); continue }
+        }
+        if parse_renderer_card(ev) is .Some(card) { out.push(card) }
+    }
+}
+
+pub fn parse_browse_response(root: std.json.Value) -> mh_types.FeedPage {
+    let title_a = walk_str(root, ["metadata", "channelMetadataRenderer", "title"])
+    let title = if title_a.is_some() { title_a } else {
+        walk_str(root, ["metadata", "playlistMetadataRenderer", "title"])
+    }
+    let items: Vec<mh_types.MediaCard> = []
+    let cont: Option<str> = .None
+    if walk_json(root, ["onResponseReceivedActions"]) is .Some(.List(actions)) {
+        for action in actions.view_of() {
+            if walk_json(action.clone(), ["appendContinuationItemsAction", "continuationItems"]) is .Some(.List(ci)) {
+                collect_browse_items(ci.view_of(), mut items, mut cont)
+            }
+        }
+    }
+    if walk_json(root, ["contents", "twoColumnBrowseResultsRenderer", "tabs"]) is .Some(.List(tabs)) {
+        for tab in tabs.view_of() {
+            let .Some(tc) = walk_json(tab.clone(), ["tabRenderer", "content"]) else { continue }
+            let tcv = tc.to_owned()
+            if walk_json(tcv, ["richGridRenderer", "contents"]) is .Some(.List(gi)) {
+                collect_browse_items(gi.view_of(), mut items, mut cont)
+            }
+            if walk_json(tcv, ["sectionListRenderer", "contents"]) is .Some(.List(secs)) {
+                for sec in secs.view_of() {
+                    if walk_json(sec.clone(), ["itemSectionRenderer", "contents"]) is .Some(.List(si)) {
+                        for sub in si.view_of() {
+                            let subv = sub.clone()
+                            if walk_json(subv, ["playlistVideoListRenderer", "contents"]) is .Some(.List(plv)) {
+                                collect_browse_items(plv.view_of(), mut items, mut cont)
+                            }
+                            if walk_json(subv, ["gridRenderer", "items"]) is .Some(.List(grid)) {
+                                collect_browse_items(grid.view_of(), mut items, mut cont)
+                            }
+                            if parse_renderer_card(subv) is .Some(card) { items.push(card) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    mh_types.FeedPage { title, items, continuation: cont }
+}
+
+priv fn resolve_browse_target(url_or_id: str) -> (str, Option<str>) needs { mh_types.HostServices } fails { mh_types.PluginError } {
+    let t = url_or_id.trim()
+    if !t.contains("/") {
+        if t.starts_with("UC") || t.starts_with("VL") { return (t.clone(), .None) }
+        if t.starts_with("PL") || t.starts_with("UU") || t.starts_with("OL") {
+            return ("VL$t", .None)
+        }
+    }
+    let parsed = mh_core.parse_url(t)?
+    if mh_core.query_param(t, "list") is .Some(list_id) {
+        if !list_id.is_empty() {
+            let bid = if list_id.starts_with("VL") { list_id } else { "VL$list_id" }
+            return (bid, .None)
+        }
+    }
+    let segs = mh_core.path_segments(parsed)
+    if segs.len() >= 2 && segs[0] == "channel" {
+        return (segs[1].clone(), .None)
+    }
+    let wc = web_client()
+    let payload = "{\"context\":${wc.build_context_json(.None, LocaleConfig.default())},\"url\":${json_quote(t)}}"
+    let req = wc.post_request("navigation/resolve_url", payload, .None, LocaleConfig.default()).with_idempotent(true)
+    let resp = mh_types.HostServices.http(req)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail mh_types.PluginError.Network {
+            message: "InnerTube resolve_url returned HTTP ${resp.status}"
+            status: .Some(resp.status)
+            retryable: resp.status >= 500 || resp.status == 429
+        }
+    }
+    let root = parse_json_value(resp.text()?)?
+    let .Some(bid) = walk_str(root, ["endpoint", "browseEndpoint", "browseId"]) else {
+        fail mh_types.PluginError.NotFound { message: "could not resolve YouTube browse target: $t" }
+    }
+    let params = walk_str(root, ["endpoint", "browseEndpoint", "params"])
+    (bid, params)
+}
+
+pub fn browse_youtube(
+    url_or_id: str
+    continuation: Option<str>
+    locale: LocaleConfig
+) -> mh_types.FeedPage needs { mh_types.HostServices } fails { mh_types.PluginError } {
+    let wc = web_client()
+    let ctx = wc.build_context_json(.None, locale)
+    let payload = if continuation is .Some(tok) {
+        "{\"context\":$ctx,\"continuation\":${json_quote(tok)}}"
+    } else {
+        let (bid, params) = resolve_browse_target(url_or_id)?
+        if params is .Some(p) {
+            "{\"context\":$ctx,\"browseId\":${json_quote(bid)},\"params\":${json_quote(p)}}"
+        } else {
+            "{\"context\":$ctx,\"browseId\":${json_quote(bid)}}"
+        }
+    }
+    let req = wc.post_request("browse", payload, .None, locale).with_idempotent(true)
+    let resp = mh_types.HostServices.http(req)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail mh_types.PluginError.Network {
+            message: "InnerTube browse returned HTTP ${resp.status}"
+            status: .Some(resp.status)
+            retryable: resp.status >= 500 || resp.status == 429
+        }
+    }
+    let root = parse_json_value(resp.text()?)?
+    parse_browse_response(root)
+}

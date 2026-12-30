@@ -1,0 +1,85 @@
+/// Shared binary helpers and error type for pure-Blood WebM and MP4 muxing.
+namespace mh_mux
+
+@derive(Eq, Show)
+pub enum MuxError {
+    Unsupported { reason: str }
+    Malformed { reason: str }
+    Io { message: str }
+}
+
+pub fn read_be_u16(data: [u8], off: u64) -> u16 {
+    (data[off].to_u16() << 8) | data[off + 1].to_u16()
+}
+
+pub fn read_be_u32(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24)
+        | (data[off + 1].to_u32() << 16)
+        | (data[off + 2].to_u32() << 8)
+        | data[off + 3].to_u32()
+}
+
+pub fn read_be_i32(data: [u8], off: u64) -> i32 {
+    read_be_u32(data, off).to_i32()
+}
+
+pub fn read_be_u64(data: [u8], off: u64) -> u64 {
+    (data[off].to_u64() << 56)
+        | (data[off + 1].to_u64() << 48)
+        | (data[off + 2].to_u64() << 40)
+        | (data[off + 3].to_u64() << 32)
+        | (data[off + 4].to_u64() << 24)
+        | (data[off + 5].to_u64() << 16)
+        | (data[off + 6].to_u64() << 8)
+        | data[off + 7].to_u64()
+}
+
+pub fn read_be_i16(data: [u8], off: u64) -> i16 {
+    read_be_u16(data, off).to_i16()
+}
+
+pub fn read_be_uint_n(data: [u8], off: u64, len: u64) -> u64 {
+    let acc: u64 = 0
+    for i in 0..len {
+        acc = (acc << 8) | data[off + i].to_u64()
+    }
+    acc
+}
+
+pub fn slice_eq4(data: [u8], off: u64, tag: [u8; 4]) -> bool {
+    if off + 4 > data.len() { return false }
+    data[off] == tag[0]
+        && data[off + 1] == tag[1]
+        && data[off + 2] == tag[2]
+        && data[off + 3] == tag[3]
+}
+
+pub fn push_fourcc(mut buf: std.bytes.Bytes, tag: [u8; 4]) {
+    buf.push_bytes(tag)
+}
+
+pub fn write_be_u32_at(mut data: [u8], off: u64, v: u32) {
+    data[off] = ((v >> 24) & 0xff).to_u8()
+    data[off + 1] = ((v >> 16) & 0xff).to_u8()
+    data[off + 2] = ((v >> 8) & 0xff).to_u8()
+    data[off + 3] = (v & 0xff).to_u8()
+}
+
+pub fn write_be_u64_at(mut data: [u8], off: u64, v: u64) {
+    for i in 0..8 {
+        let shift: u64 = (7 - i) * 8
+        data[off + i] = ((v >> shift) & 0xff).to_u8()
+    }
+}
+
+pub fn read_file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { MuxError } {
+    std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, path: ep } => fail MuxError.Io { message: "read '$ep': $kind" }
+    }
+}
+
+pub fn write_file_atomic(path: str, data: [u8]) needs { std.sys.Fs } fails { MuxError } {
+    std.sys.Fs.write_atomic(path, data) catch {
+        std.sys.IoError { kind, path: ep } => fail MuxError.Io { message: "write '$ep': $kind" }
+    }
+}

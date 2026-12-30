@@ -1,0 +1,37 @@
+/// Unit tests for mh_net (Netscape cookies, SSRF/redirect/loopback validation, Retry-After cap).
+namespace mh_net
+
+test "netscape cookie parser handles HttpOnly, expiry, secure, and rejects malformed rows" {
+    let sample = """
+        # Netscape HTTP Cookie File
+        .youtube.com\tTRUE\t/\tTRUE\t4102444800\tCONSENT\tYES+1
+        #HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tabc123
+        .youtube.com\tTRUE\t/\tTRUE\t1000\tEXPIRED\tdead
+        .youtube.com\tTRUE\t/\tMAYBE\t0\tBADSEC\tval
+        .youtube.com\tTRUE\t/\tTRUE\t-1\tNEG\tval
+        """
+    let jar = CookieJar.from_netscape_str(sample)
+    assert jar.len() == 3
+    let hdr = jar.header_for_url_at("https://www.youtube.com/watch?v=dQw4w9WgXcQ", 1_700_000_000)
+    assert hdr == .Some("CONSENT=YES+1; SAPISID=abc123")
+    assert jar.header_for_url_at("http://www.youtube.com/watch?v=dQw4w9WgXcQ", 1_700_000_000).is_none()
+}
+
+test "ssrf validator blocks metadata, private IPs, file scheme, downgrades, and prefix bypasses" {
+    assert (try validate_request_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ", true, false)).is_ok()
+    assert (try validate_request_url("http://169.254.169.254/latest/meta-data", false, true)).is_err()
+    assert (try validate_request_url("http://metadata.google.internal/", false, true)).is_err()
+    assert (try validate_request_url("http://127.0.0.1:4416/get_pot", true, false)).is_err()
+    assert (try validate_request_url("http://127.0.0.1:4416/get_pot", true, true)).is_ok()
+    assert (try validate_request_url("file:///etc/passwd", true, false)).is_err()
+    assert (try validate_request_url("http://evil.localhost/", true, true)).is_err()
+    assert (try validate_request_url("http://[::1]:8080/", true, false)).is_err()
+    assert (try validate_request_url("http://100.64.0.1/", true, true)).is_err()
+    assert (try validate_request_url("http://10.0.0.1/", true, true)).is_err()
+    assert (try validate_request_url("http://127.0.0.1.evil.com/", true, true)).is_ok()
+    // Note: DNS rebinding domains like 127.0.0.1.nip.io are blocked at connect time by
+    // http.Client.Reactor (allow_private_ips: false) after DNS resolution.
+    assert (try validate_redirect_hop("https://example.com/a", "http://example.com/b", true)).is_err()
+    assert (try validate_redirect_hop("https://example.com/a", "https://192.168.1.1/admin", true)).is_err()
+    assert parse_capped_retry_after(.Some("120")) == .Some(30)
+}

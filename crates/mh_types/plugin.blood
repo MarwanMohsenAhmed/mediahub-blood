@@ -1,0 +1,140 @@
+/// Transport-agnostic HTTP types, `HostServices`, and search query options.
+namespace mh_types
+
+/// Supported HTTP methods for plugin requests issued via `HostServices`.
+@derive(Copy, Eq, Show)
+pub enum HttpMethod {
+    Get
+    Post
+    Head
+}
+
+/// Transport-agnostic HTTP request issued by a plugin to `HostServices`.
+@derive(Show)
+pub struct HttpRequest {
+    pub method: HttpMethod
+    pub url: str
+    pub headers: Vec<HeaderEntry> = []
+    pub body: Option<Vec<u8>> = .None
+    pub timeout_secs: Option<u64> = .None
+    /// Cookieless native profiles (VISIONOS, IOS_PRODUCER) set this to false.
+    pub send_cookies: bool = true
+    /// Defaults true for GET/HEAD, false for POST.
+    pub idempotent: bool = true
+    /// Permits literal loopback hosts (`127.0.0.1`, `::1`, `localhost`) under SSRF blocking.
+    pub allow_loopback: bool = false
+}
+
+pub fn HttpRequest.get(url: str) -> HttpRequest {
+    HttpRequest {
+        method: .Get
+        url: url.clone()
+        send_cookies: true
+        idempotent: true
+        allow_loopback: false
+    }
+}
+
+pub fn HttpRequest.post_json(url: str, json_body: str) -> HttpRequest {
+    let bytes = std.bytes.of_str(json_body)
+    HttpRequest {
+        method: .Post
+        url: url.clone()
+        headers: [HeaderEntry { name: "content-type", value: "application/json" }]
+        body: .Some(bytes)
+        send_cookies: true
+        idempotent: false
+        allow_loopback: false
+    }
+}
+
+pub fn HttpRequest.with_header(move req: HttpRequest, name: str, value: str) -> HttpRequest {
+    let key = std.text.ascii_lower_str(name)
+    let kept: Vec<HeaderEntry> = []
+    for h in req.headers {
+        if std.text.ascii_lower_str(h.name) != key {
+            kept.push(h.clone())
+        }
+    }
+    kept.push(HeaderEntry { name: key, value: value.clone() })
+    HttpRequest { headers: kept, ..req }
+}
+
+pub fn HttpRequest.with_timeout_secs(move req: HttpRequest, secs: u64) -> HttpRequest {
+    HttpRequest { timeout_secs: .Some(secs), ..req }
+}
+
+pub fn HttpRequest.with_cookies(move req: HttpRequest, send_cookies: bool) -> HttpRequest {
+    HttpRequest { send_cookies, ..req }
+}
+
+pub fn HttpRequest.with_idempotent(move req: HttpRequest, idempotent: bool) -> HttpRequest {
+    HttpRequest { idempotent, ..req }
+}
+
+pub fn HttpRequest.with_allow_loopback(move req: HttpRequest, allow_loopback: bool) -> HttpRequest {
+    HttpRequest { allow_loopback, ..req }
+}
+
+/// Transport-agnostic HTTP response returned by `HostServices.http`.
+pub struct HttpResponse {
+    pub status: u16
+    /// Lowercase header entries preserving duplicates (such as multiple `set-cookie`).
+    pub headers: Vec<HeaderEntry> = []
+    pub body: Vec<u8> = []
+    pub final_url: str
+}
+
+pub fn HttpResponse.header(resp: HttpResponse, name: str) -> Option<str> {
+    let target = std.text.ascii_lower_str(name)
+    let found: Option<str> = .None
+    for h in resp.headers {
+        if std.text.ascii_lower_str(h.name) == target {
+            found = .Some(h.value.clone())
+        }
+    }
+    found
+}
+
+pub fn HttpResponse.header_values(resp: HttpResponse, name: str) -> Vec<str> {
+    let target = std.text.ascii_lower_str(name)
+    let out: Vec<str> = []
+    for h in resp.headers {
+        if std.text.ascii_lower_str(h.name) == target {
+            out.push(h.value.clone())
+        }
+    }
+    out
+}
+
+pub fn HttpResponse.set_cookies(resp: HttpResponse) -> Vec<str> {
+    resp.header_values("set-cookie")
+}
+
+pub fn HttpResponse.text(resp: HttpResponse) -> str fails { PluginError } {
+    std.text.from_utf8_slice(resp.body) catch {
+        std.Malformed { at } => fail PluginError.Parse {
+            context: "UTF-8 decode from ${resp.final_url}"
+            message: "invalid UTF-8 at byte $at"
+        }
+    }
+}
+
+/// Capabilities injected by the host runtime into every plugin call.
+pub service HostServices {
+    fn http(req: HttpRequest) -> HttpResponse fails { PluginError }
+    fn cache_get(key: str) -> Option<Vec<u8>> fails { PluginError }
+    fn cache_set(key: str, value: [u8], ttl_secs: u64) fails { PluginError }
+}
+
+/// Plugin-agnostic search options matching mediahub-rs `SearchQueryOptions`.
+@derive(Eq, Show, Default)
+pub struct SearchQueryOptions {
+    pub sort: Option<str> = .None
+    pub upload_date: Option<str> = .None
+    pub duration: Option<str> = .None
+    pub kind: Option<str> = .None
+    pub features: Vec<str> = []
+    pub limit: Option<u64> = .None
+    pub continuation: Option<str> = .None
+}

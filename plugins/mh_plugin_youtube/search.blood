@@ -1,0 +1,484 @@
+/// InnerTube `/youtubei/v1/search` with protobuf-encoded sort/filter params & continuation pagination.
+namespace mh_plugin_youtube
+
+/// Encodes sort + filters into YouTube's URL-encoded base64 protobuf `params` value.
+pub fn encode_search_params(opts: mh_types.SearchQueryOptions) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let sort_s = std.text.ascii_lower_str((opts.sort ?? "").trim())
+    let sort_val: u8 = match sort_s {
+        "rating" => 1
+        "date" | "upload_date" | "upload-date" | "newest" => 2
+        "views" | "view_count" | "view-count" => 3
+        _ => 0
+    }
+    if sort_val > 0 {
+        out.push_byte(0x08)
+        out.push_byte(sort_val)
+    }
+
+    let inner = std.bytes.Bytes.new()
+    let up_s = std.text.ascii_lower_str((opts.upload_date ?? "").trim())
+    let up_val: u8 = match up_s {
+        "hour" | "last-hour" | "last_hour" => 1
+        "today" | "day" => 2
+        "week" | "this-week" | "this_week" => 3
+        "month" | "this-month" | "this_month" => 4
+        "year" | "this-year" | "this_year" => 5
+        _ => 0
+    }
+    if up_val > 0 { inner.push_byte(0x08); inner.push_byte(up_val) }
+
+    let kind_s = std.text.ascii_lower_str((opts.kind ?? "").trim())
+    let kind_val: u8 = match kind_s {
+        "video" | "videos" => 1
+        "channel" | "channels" => 2
+        "playlist" | "playlists" => 3
+        "movie" | "movies" => 4
+        _ => 0
+    }
+    if kind_val > 0 { inner.push_byte(0x10); inner.push_byte(kind_val) }
+
+    let dur_s = std.text.ascii_lower_str((opts.duration ?? "").trim())
+    let dur_val: u8 = match dur_s {
+        "short" => 1
+        "long" => 2
+        "medium" | "mid" => 3
+        _ => 0
+    }
+    if dur_val > 0 { inner.push_byte(0x18); inner.push_byte(dur_val) }
+
+    let f_fields: Vec<u8> = []
+    for raw in opts.features {
+        let f = std.text.ascii_lower_str(raw.trim())
+        let field_num: u8 = match f {
+            "hd" => 4
+            "subtitles" | "cc" => 5
+            "creative-commons" | "creative_commons" | "creativecommons" => 6
+            "360" => 7
+            "vr180" | "vr" => 8
+            "3d" => 9
+            "hdr" => 10
+            "location" => 11
+            "purchased" => 12
+            "4k" => 14
+            "live" => 15
+            _ => 0
+        }
+        if field_num > 0 && !f_fields.contains(field_num) {
+            f_fields.push(field_num)
+        }
+    }
+    f_fields.sort()
+    for field in f_fields {
+        inner.push_byte(field << 3)
+        inner.push_byte(0x01)
+    }
+
+    if !inner.is_empty() {
+        out.push_byte(0x12)
+        if inner.len() < 0x80 {
+            out.push_byte(inner.len().to_u8())
+        } else {
+            out.push_byte(((inner.len() & 0x7f) | 0x80).to_u8())
+            out.push_byte((inner.len() >> 7).to_u8())
+        }
+        out.push_bytes(inner.view_of())
+    }
+    if out.is_empty() { return .None }
+    let b64 = std.enc.base64_str(out.view_of(), .Standard)
+    .Some(mh_core.percent_encode(b64))
+}
+
+priv fn is_duration_text(s: str) -> bool {
+    let t = s.trim()
+    if t.is_empty() || !t.contains(":") { return false }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if !((b >= '0' && b <= '9') || b == ':') { return false }
+    }
+    true
+}
+
+priv fn is_time_text(s: str) -> bool {
+    let l = std.text.ascii_lower_str(s)
+    l.contains("ago") || l.contains("streamed") || l.contains("premiered")
+        || l.contains("scheduled") || l.contains("waiting")
+}
+
+priv fn find_first_string_bounded(v: std.json.Value, key: str, depth: u64) -> Option<str> {
+    if depth == 0 { return .None }
+    match v {
+        .Object { keys, values } => {
+            if v.get_view(key) is .Some(.Str(s)) {
+                let t = s.trim()
+                if !t.is_empty() { return .Some(t) }
+            }
+            for i in 0..values.len() {
+                if find_first_string_bounded(values[i].clone(), key, depth - 1) is .Some(found) {
+                    return .Some(found)
+                }
+            }
+            let _ = keys
+            .None
+        }
+        .List(items) => {
+            for item in items.view_of() {
+                if find_first_string_bounded(item.clone(), key, depth - 1) is .Some(found) {
+                    return .Some(found)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn collect_badge_texts(v: std.json.Value, mut out: Vec<(str, str)>, depth: u64) {
+    if depth > 12 { return }
+    match v {
+        .Object { values, .. } => {
+            if v.get_view("thumbnailOverlayTimeStatusRenderer") is .Some(ov) {
+                let ov_v = ov.to_owned()
+                if walk_text(ov_v, ["text"]) is .Some(txt) {
+                    out.push((txt, walk_str(ov_v, ["style"]) ?? ""))
+                }
+            }
+            if v.get_view("thumbnailBadgeViewModel") is .Some(bd) {
+                let bd_v = bd.to_owned()
+                if walk_text(bd_v, ["text"]) is .Some(txt) {
+                    let st = walk_str(bd_v, ["badgeStyle"]) ?? walk_str(bd_v, ["style"]) ?? ""
+                    out.push((txt, st))
+                }
+            }
+            for child in values.view_of() {
+                collect_badge_texts(child.clone(), mut out, depth + 1)
+            }
+        }
+        .List(items) => {
+            for child in items.view_of() {
+                collect_badge_texts(child.clone(), mut out, depth + 1)
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Converts a `lockupViewModel`, `shortsLockupViewModel`, `reelItemRenderer`,
+/// `videoRenderer`, `channelRenderer`, or `playlistRenderer` into a `MediaCard`.
+pub fn parse_renderer_card(entry: std.json.Value) -> Option<mh_types.MediaCard> {
+    if entry.get_view("lockupViewModel") is .Some(lv) {
+        let l = lv.to_owned()
+        let .Some(id) = walk_str(l, ["contentId"]) else { return .None }
+        let title = walk_str(l, ["metadata", "lockupMetadataViewModel", "title", "content"]) ?? id.clone()
+        let ctype = walk_str(l, ["contentType"]) ?? ""
+        let is_explicit_video = ctype == "LOCKUP_CONTENT_TYPE_VIDEO"
+        let has_col_thumb = walk_json(l, ["contentImage", "collectionThumbnailViewModel"]).is_some()
+        let is_playlist = ctype == "LOCKUP_CONTENT_TYPE_PLAYLIST"
+            || ctype == "LOCKUP_CONTENT_TYPE_PODCAST"
+            || has_col_thumb
+            || (!is_explicit_video && (id.starts_with("PL") || id.starts_with("OLAK") || id.starts_with("RD")))
+        let is_channel = ctype == "LOCKUP_CONTENT_TYPE_CHANNEL"
+            || (!is_explicit_video && id.starts_with("UC") && id.len() >= 20)
+
+        let parts: Vec<str> = []
+        if walk_json(l, ["metadata", "lockupMetadataViewModel", "metadata", "contentMetadataViewModel", "metadataRows"]) is .Some(.List(rows)) {
+            for row in rows.view_of() {
+                let rv = row.clone()
+                if rv.get_view("metadataParts") is .Some(.List(mparts)) {
+                    for mp in mparts.view_of() {
+                        let mpv = mp.clone()
+                        if mpv.get_view("text") is .Some(tv) {
+                            if extract_text(tv.to_owned()) is .Some(txt) {
+                                if txt != "•" && txt != "·" { parts.push(txt) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let badges: Vec<(str, str)> = []
+        collect_badge_texts(l, mut badges, 0)
+        let duration_text: Option<str> = .None
+        let is_live = false
+        for (bt, bs) in badges {
+            if std.text.ascii_upper_str(bt).contains("LIVE") || std.text.eq_ignore_ascii_case(bs, "LIVE") {
+                is_live = true
+            } else if is_duration_text(bt) {
+                duration_text = .Some(bt.clone())
+            }
+        }
+        let view_count_text: Option<str> = .None
+        for p in parts {
+            let lp = std.text.ascii_lower_str(p)
+            if lp.contains("view") || lp.contains("watching") {
+                view_count_text = .Some(p.clone())
+                if lp.contains("watching") { is_live = true }
+                break
+            }
+        }
+        let subtitle: Option<str> = .None
+        for p in parts {
+            if is_time_text(p) { subtitle = .Some(p.clone()); break }
+        }
+        let channel_name: Option<str> = .None
+        for p in parts {
+            let eq_vc = if view_count_text is .Some(v) { p == v } else { false }
+            let eq_sb = if subtitle is .Some(s) { p == s } else { false }
+            if !eq_vc && !eq_sb && !is_time_text(p) {
+                channel_name = .Some(p.clone())
+                break
+            }
+        }
+
+        let thumbs: Vec<mh_types.Thumbnail> = []
+        let srcs_a = walk_json(l, ["contentImage", "thumbnailViewModel", "image", "sources"])
+        let srcs_opt = if srcs_a.is_some() { srcs_a } else {
+            walk_json(l, ["contentImage", "collectionThumbnailViewModel", "primaryThumbnail", "thumbnailViewModel", "image", "sources"])
+        }
+        if srcs_opt is .Some(sv) {
+            thumbs = extract_thumbnails(sv.to_owned())
+        }
+        let kind: mh_types.MediaCardKind = if is_channel { .Channel } else if is_playlist { .Playlist } else if is_live { .Live } else { .Video }
+        let url = if is_channel {
+            "https://www.youtube.com/channel/$id"
+        } else if is_playlist {
+            "https://www.youtube.com/playlist?list=$id"
+        } else {
+            "https://www.youtube.com/watch?v=$id"
+        }
+        return .Some(mh_types.MediaCard {
+            id
+            plugin_id: "youtube"
+            kind
+            url
+            title
+            subtitle
+            channel_name: if is_channel { .None } else { channel_name }
+            duration_text: if is_channel || is_playlist { .None } else { duration_text }
+            view_count_text: if is_channel || is_playlist { .None } else { view_count_text }
+            thumbnails: thumbs
+        })
+    }
+
+    if entry.get_view("shortsLockupViewModel") is .Some(sv) {
+        let s = sv.to_owned()
+        let id = find_first_string_bounded(s, "videoId", 16) ?? find_first_string_bounded(s, "contentId", 16) ?? return .None
+        let title = walk_text(s, ["overlayMetadata", "primaryText"]) ?? id.clone()
+        let views = walk_text(s, ["overlayMetadata", "secondaryText"])
+        return .Some(mh_types.MediaCard {
+            id
+            plugin_id: "youtube"
+            kind: .Video
+            url: "https://www.youtube.com/shorts/$id"
+            title
+            view_count_text: views
+        })
+    }
+
+    if entry.get_view("reelItemRenderer") is .Some(rv) {
+        let r = rv.to_owned()
+        let .Some(id) = walk_str(r, ["videoId"]) else { return .None }
+        return .Some(mh_types.MediaCard {
+            id
+            plugin_id: "youtube"
+            kind: .Video
+            url: "https://www.youtube.com/shorts/$id"
+            title: walk_text(r, ["headline"]) ?? id.clone()
+            view_count_text: walk_text(r, ["viewCountText"])
+        })
+    }
+
+    if entry.get_view("videoRenderer") is .Some(vv) {
+        let v = vv.to_owned()
+        let .Some(id) = walk_str(v, ["videoId"]) else { return .None }
+        let dur = walk_text(v, ["lengthText"])
+        let is_live = false
+        if dur.is_none() {
+            if v.get_view("badges") is .Some(.List(b_arr)) {
+                for b in b_arr.view_of() {
+                    if walk_str(b.clone(), ["metadataBadgeRenderer", "style"]) == .Some("BADGE_STYLE_TYPE_LIVE_NOW") {
+                        is_live = true
+                    }
+                }
+            }
+        }
+        let thumbs: Vec<mh_types.Thumbnail> = if v.get_view("thumbnail") is .Some(t) { extract_thumbnails(t.to_owned()) } else { [] }
+        let cn_a = walk_text(v, ["ownerText"])
+        let vc_a = walk_text(v, ["shortViewCountText"])
+        return .Some(mh_types.MediaCard {
+            id
+            plugin_id: "youtube"
+            kind: if is_live { .Live } else { .Video }
+            url: "https://www.youtube.com/watch?v=$id"
+            title: walk_text(v, ["title"]) ?? id.clone()
+            subtitle: walk_text(v, ["publishedTimeText"])
+            channel_name: if cn_a.is_some() { cn_a } else { walk_text(v, ["longBylineText"]) }
+            duration_text: dur
+            view_count_text: if vc_a.is_some() { vc_a } else { walk_text(v, ["viewCountText"]) }
+            thumbnails: thumbs
+        })
+    }
+
+    if entry.get_view("channelRenderer") is .Some(cv) {
+        let c = cv.to_owned()
+        let .Some(id) = walk_str(c, ["channelId"]) else { return .None }
+        let thumbs: Vec<mh_types.Thumbnail> = if c.get_view("thumbnail") is .Some(t) { extract_thumbnails(t.to_owned()) } else { [] }
+        let sb_a = walk_text(c, ["subscriberCountText"])
+        return .Some(mh_types.MediaCard {
+            id
+            plugin_id: "youtube"
+            kind: .Channel
+            url: "https://www.youtube.com/channel/$id"
+            title: walk_text(c, ["title"]) ?? id.clone()
+            subtitle: if sb_a.is_some() { sb_a } else { walk_text(c, ["videoCountText"]) }
+            thumbnails: thumbs
+        })
+    }
+
+    if entry.get_view("playlistRenderer") is .Some(pv) {
+        let p = pv.to_owned()
+        let .Some(id) = walk_str(p, ["playlistId"]) else { return .None }
+        let sub: Option<str> = if walk_str(p, ["videoCount"]) is .Some(vc) { .Some("$vc videos") } else { .None }
+        let thumbs: Vec<mh_types.Thumbnail> = if walk_json(p, ["thumbnails", "0"]) is .Some(t) { extract_thumbnails(t.to_owned()) } else { [] }
+        let cn_p = walk_text(p, ["shortBylineText"])
+        return .Some(mh_types.MediaCard {
+            id
+            plugin_id: "youtube"
+            kind: .Playlist
+            url: "https://www.youtube.com/playlist?list=$id"
+            title: walk_text(p, ["title"]) ?? id.clone()
+            subtitle: sub
+            channel_name: if cn_p.is_some() { cn_p } else { walk_text(p, ["longBylineText"]) }
+            thumbnails: thumbs
+        })
+    }
+    .None
+}
+
+priv fn collect_section_items(sections: [std.json.Value], mut out: Vec<mh_types.MediaCard>, mut next_cont: Option<str>) {
+    for section in sections {
+        let sv = section.clone()
+        if next_cont.is_none() {
+            if extract_continuation_token(sv) is .Some(tok) { next_cont = .Some(tok) }
+        }
+        if walk_json(sv, ["itemSectionRenderer", "contents"]) is .Some(.List(contents)) {
+            for entry in contents.view_of() {
+                let ev = entry.clone()
+                if parse_renderer_card(ev) is .Some(card) {
+                    out.push(card)
+                } else if next_cont.is_none() {
+                    if extract_continuation_token(ev) is .Some(tok) { next_cont = .Some(tok) }
+                }
+            }
+        } else if parse_renderer_card(sv) is .Some(card) {
+            out.push(card)
+        }
+    }
+}
+
+pub fn parse_search_response(root: std.json.Value, title: Option<str>) -> mh_types.FeedPage {
+    let items: Vec<mh_types.MediaCard> = []
+    let cont: Option<str> = .None
+    if walk_json(root, ["contents", "twoColumnSearchResultsRenderer", "primaryContents", "sectionListRenderer", "contents"]) is .Some(.List(secs)) {
+        collect_section_items(secs.view_of(), mut items, mut cont)
+    }
+    if walk_json(root, ["onResponseReceivedCommands"]) is .Some(.List(cmds)) {
+        for cmd in cmds.view_of() {
+            if walk_json(cmd.clone(), ["appendContinuationItemsAction", "continuationItems"]) is .Some(.List(ci)) {
+                collect_section_items(ci.view_of(), mut items, mut cont)
+            }
+        }
+    }
+    mh_types.FeedPage { title: title.clone(), items, continuation: cont }
+}
+
+priv fn fetch_search_page(
+    query: str
+    continuation: Option<str>
+    params: Option<str>
+    locale: LocaleConfig
+) -> mh_types.FeedPage needs { mh_types.HostServices } fails { mh_types.PluginError } {
+    let vd: Option<str> = if (try mh_types.HostServices.cache_get(VISITOR_DATA_CACHE_KEY)).ok() is .Some(.Some(bytes)) {
+        let s = (std.text.from_utf8_slice(bytes) ?? "").trim()
+        if s.is_empty() { .None } else { .Some(s) }
+    } else {
+        .None
+    }
+    let wc = web_client()
+    let ctx = wc.build_context_json(vd, locale)
+    let payload = if continuation is .Some(tok) {
+        "{\"context\":$ctx,\"continuation\":${json_quote(tok)}}"
+    } else if params is .Some(p) {
+        "{\"context\":$ctx,\"query\":${json_quote(query)},\"params\":${json_quote(p)}}"
+    } else {
+        "{\"context\":$ctx,\"query\":${json_quote(query)}}"
+    }
+    let req = wc.post_request("search", payload, vd, locale).with_idempotent(true)
+    let resp = mh_types.HostServices.http(req)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail mh_types.PluginError.Network {
+            message: "InnerTube search returned HTTP ${resp.status}"
+            status: .Some(resp.status)
+            retryable: resp.status >= 500 || resp.status == 429
+        }
+    }
+    let root = parse_json_value(resp.text()?)?
+    parse_search_response(root, .Some(query.clone()))
+}
+
+priv fn card_kind_key(k: mh_types.MediaCardKind) -> str {
+    match k {
+        .Video => "v"
+        .Channel => "c"
+        .Playlist => "p"
+        .Live => "l"
+    }
+}
+
+/// Searches YouTube with filters, sort order, and multi-page continuation pagination honoring `limit`.
+pub fn search_youtube(
+    query: str
+    opts: mh_types.SearchQueryOptions
+    locale: LocaleConfig
+) -> mh_types.FeedPage needs { mh_types.HostServices } fails { mh_types.PluginError } {
+    let params = encode_search_params(opts)
+    let .Some(limit) = opts.limit else {
+        return fetch_search_page(query, opts.continuation, params, locale)?
+    }
+    if limit == 0 {
+        return mh_types.FeedPage { title: .Some(query.clone()), items: [], continuation: opts.continuation.clone() }
+    }
+    let items: Vec<mh_types.MediaCard> = []
+    let seen: Set<str> = []
+    let next_tok = opts.continuation.clone()
+    let first = true
+    let ret_cont: Option<str> = .None
+    for _ in 0..30 {
+        let p_arg: Option<str> = if first { params.clone() } else { .None }
+        let page = fetch_search_page(query, next_tok, p_arg, locale)?
+        first = false
+        let page_cont = page.continuation
+        for card in page.items {
+            let key = "${card_kind_key(card.kind)}:${card.id}"
+            if seen.insert(key) {
+                items.push(card.clone())
+            }
+        }
+        if items.len() >= limit {
+            if items.len() > limit {
+                items.truncate(limit)
+                ret_cont = .None
+            } else {
+                ret_cont = page_cont
+            }
+            break
+        }
+        if page_cont.is_none() {
+            ret_cont = .None
+            break
+        }
+        next_tok = page_cont
+        ret_cont = next_tok.clone()
+    }
+    mh_types.FeedPage { title: .Some(query.clone()), items, continuation: ret_cont }
+}

@@ -1,0 +1,21 @@
+/// MediaHub rebuilt in Blood (anomalyco/blood).
+/// Mirrors mediahub-rs workspace layout with strict per-package capabilities.
+Workspace {
+    toolchain: "0.0.28"
+    members: [
+        "crates/mh_types"
+        "crates/mh_cache"
+        "crates/mh_net"
+        "crates/mh_core"
+        "crates/mh_mux"
+        "crates/mh_dl"
+        "plugins/mh_plugin_youtube"
+        "apps/mh_cli"
+        "apps/mh_launcher"
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

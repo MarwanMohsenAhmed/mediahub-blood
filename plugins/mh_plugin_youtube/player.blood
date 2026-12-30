@@ -1,0 +1,336 @@
+/// InnerTube `/youtubei/v1/player` extraction, `visitorData` bootstrap & re-bootstrap,
+/// playability fallback matrix, `/next` chapters & likes enrichment, and lazy secondary probe.
+namespace mh_plugin_youtube
+
+pub const VISITOR_DATA_CACHE_KEY: str = "yt:visitor_data:v1"
+pub const VISITOR_DATA_TTL_SECS: u64 = 6 * 60 * 60
+
+pub fn parse_video_id(raw_url: str) -> str fails { mh_types.PluginError } {
+    let trimmed = raw_url.trim()
+    if mh_core.is_bare_youtube_video_id(trimmed) {
+        return trimmed.clone()
+    }
+    let parsed = mh_core.parse_url(trimmed)?
+    let host = std.text.ascii_lower_str(parsed.host)
+    if host == "youtu.be" {
+        let segs = mh_core.path_segments(parsed)
+        if segs.len() > 0 && mh_core.is_bare_youtube_video_id(segs[0]) {
+            return segs[0].clone()
+        }
+    }
+    if mh_core.query_param(trimmed, "v") is .Some(v) {
+        if mh_core.is_bare_youtube_video_id(v) { return v }
+    }
+    let segs = mh_core.path_segments(parsed)
+    if segs.len() >= 2 {
+        match segs[0] {
+            "shorts" | "embed" | "live" | "v" => {
+                if mh_core.is_bare_youtube_video_id(segs[1]) {
+                    return segs[1].clone()
+                }
+            }
+            _ => ()
+        }
+    }
+    fail mh_types.PluginError.InvalidUrl {
+        message: "could not extract YouTube video ID from '$raw_url'"
+    }
+}
+
+priv fn build_player_payload(
+    video_id: str
+    client: InnerTubeClient
+    visitor_data: Option<str>
+    po_token: Option<str>
+    locale: LocaleConfig
+) -> str {
+    let ctx = client.build_context_json(visitor_data, locale)
+    let base = "\"context\":$ctx,\"videoId\":${json_quote(video_id)},\"contentCheckOk\":true,\"racyCheckOk\":true"
+    if po_token is .Some(tok) {
+        let t = tok.trim()
+        if !t.is_empty() {
+            return "{$base,\"serviceIntegrityDimensions\":{\"poToken\":${json_quote(t)}}}"
+        }
+    }
+    "{$base}"
+}
+
+priv fn bootstrap_visitor_data() -> Option<str> needs { mh_types.HostServices } {
+    let wc = web_client()
+    let payload = "{\"context\":${wc.build_context_json(.None, LocaleConfig.default())}}"
+    let req = wc.post_request("visitor_id", payload, .None, LocaleConfig.default()).with_cookies(false)
+    let resp = (try mh_types.HostServices.http(req)).ok() ?? return .None
+    if resp.status < 200 || resp.status >= 300 { return .None }
+    let text = (try resp.text()).ok() ?? return .None
+    let root = (try parse_json_value(text)).ok() ?? return .None
+    let vd = (walk_str(root, ["responseContext", "visitorData"]) ?? "").trim()
+    if vd.is_empty() { return .None }
+    let _ = try mh_types.HostServices.cache_set(VISITOR_DATA_CACHE_KEY, std.bytes.of_str(vd), VISITOR_DATA_TTL_SECS)
+    .Some(vd)
+}
+
+priv fn load_or_bootstrap_visitor_data() -> Option<str> needs { mh_types.HostServices } {
+    if (try mh_types.HostServices.cache_get(VISITOR_DATA_CACHE_KEY)).ok() is .Some(.Some(bytes)) {
+        let s = (std.text.from_utf8_slice(bytes) ?? "").trim()
+        if !s.is_empty() { return .Some(s) }
+    }
+    bootstrap_visitor_data()
+}
+
+priv fn fetch_with_client(
+    video_id: str
+    client: InnerTubeClient
+    visitor_data: Option<str>
+    player_pot: Option<str>
+    gvs_pot: Option<str>
+    locale: LocaleConfig
+    extracted_at: u64
+) -> (mh_types.MediaItem, Vec<str>, Option<str>) needs { mh_types.HostServices } fails { mh_types.PluginError } {
+    let payload = build_player_payload(video_id, client, visitor_data, player_pot, locale)
+    let req = client.post_request("player", payload, visitor_data, locale).with_idempotent(true)
+    let resp = mh_types.HostServices.http(req)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail mh_types.PluginError.Network {
+            message: "InnerTube player returned HTTP ${resp.status}"
+            status: .Some(resp.status)
+            retryable: resp.status >= 500 || resp.status == 429
+        }
+    }
+    let text = resp.text()?
+    let root = parse_json_value(text)?
+    let resp_vd: Option<str> = if walk_str(root, ["responseContext", "visitorData"]) is .Some(v) {
+        let t = v.trim()
+        if t.is_empty() { .None } else { .Some(t) }
+    } else {
+        .None
+    }
+
+    if walk_str(root, ["videoDetails", "videoId"]) is .Some(ret_id) {
+        if !ret_id.is_empty() && ret_id != video_id {
+            fail mh_types.PluginError.Unavailable {
+                reason: "client ${client.name} returned mismatched videoId '$ret_id' (expected '$video_id')"
+            }
+        }
+    }
+
+    classify_playability(root, client)?
+    let (formats, warnings, hls_url_opt) = parse_formats(root, client, extracted_at, video_id)?
+
+    if gvs_pot is .Some(pot) {
+        let pt = pot.trim()
+        if !pt.is_empty() {
+            for f in mut formats {
+                if !f.is_hls {
+                    f.url = append_pot_param(f.url, pt)
+                }
+            }
+        }
+    }
+
+    let title = walk_str(root, ["videoDetails", "title"]) ?? "Untitled YouTube Video"
+    let description = walk_str(root, ["videoDetails", "shortDescription"])
+    let channel_name = walk_str(root, ["videoDetails", "author"])
+    let channel_id = walk_str(root, ["videoDetails", "channelId"])
+    let duration_secs = walk_u64(root, ["videoDetails", "lengthSeconds"])
+    let view_count = walk_u64(root, ["videoDetails", "viewCount"])
+    let is_live = walk_bool(root, ["videoDetails", "isLive"]) ?? false
+    let up_a = walk_str(root, ["microformat", "playerMicroformatRenderer", "uploadDate"])
+    let upload_date = if up_a.is_some() { up_a } else {
+        walk_str(root, ["microformat", "playerMicroformatRenderer", "publishDate"])
+    }
+    let thumbnails: Vec<mh_types.Thumbnail> = if walk_json(root, ["videoDetails", "thumbnail"]) is .Some(tv) {
+        extract_thumbnails(tv.to_owned())
+    } else {
+        []
+    }
+    let subtitles = parse_subtitles(root, client.supports_cookies)
+
+    if hls_url_opt is .Some(hls_url) {
+        let exp_try = try expand_hls_manifest(hls_url, client, extracted_at, video_id)
+        match exp_try {
+            .Ok(expanded) => {
+                if !expanded.is_empty() {
+                    formats.retain { f => !(f.is_hls && f.format_id == "hls") }
+                    let seen: Set<str> = []
+                    for f in formats {
+                        seen.insert("${f.format_id}|${f.language ?? ""}|${f.is_hls}")
+                    }
+                    for ef in expanded {
+                        let k = "${ef.format_id}|${ef.language ?? ""}|${ef.is_hls}"
+                        if seen.insert(k) {
+                            formats.push(ef.clone())
+                        }
+                    }
+                }
+            }
+            .Err(err) => {
+                warnings.push("failed to expand HLS manifest for ${client.name}: ${err.summary()}")
+            }
+        }
+    }
+
+    disambiguate_format_ids(mut formats)
+    let chapters: Vec<mh_types.Chapter> = if description is .Some(desc) {
+        parse_chapters_from_description(desc, duration_secs)
+    } else {
+        []
+    }
+
+    let item = mh_types.MediaItem {
+        id: video_id.clone()
+        plugin_id: "youtube"
+        url: "https://www.youtube.com/watch?v=$video_id"
+        title
+        description
+        channel_name
+        channel_id
+        duration_secs
+        view_count
+        like_count: .None
+        upload_date
+        is_live
+        thumbnails
+        formats
+        subtitles
+        chapters
+    }
+    (item, warnings, resp_vd)
+}
+
+/// Checks whether a URL belongs to YouTube.
+pub fn can_handle_youtube(raw_url: str) -> bool {
+    let parsed = mh_core.parse_url(raw_url) catch { _ => return false }
+    let h = std.text.ascii_lower_str(parsed.host)
+    h == "youtu.be"
+        || h == "youtube.com"
+        || h.ends_with(".youtube.com")
+        || h == "youtube-nocookie.com"
+        || h.ends_with(".youtube-nocookie.com")
+}
+
+/// Returns the YouTube plugin manifest.
+pub fn youtube_manifest(matrix: ClientMatrix) -> mh_types.PluginManifest {
+    mh_types.PluginManifest {
+        id: "youtube"
+        name: "YouTube"
+        version: "0.2.0-blood"
+        description: "YouTube InnerTube extractor (${matrix.summary_names()})"
+        domains: ["youtube.com", "youtu.be", "music.youtube.com", "youtube-nocookie.com"]
+        capabilities: mh_types.Capabilities {
+            extract_item: true
+            search: true
+            browse_channel: true
+            browse_playlist: true
+            live_streams: true
+            requires_cookies: false
+        }
+    }
+}
+
+/// Extracts a YouTube video using the hot-updatable `ClientMatrix`, PO-token config, and locale.
+pub fn extract_video(
+    raw_url: str
+    po_cfg: PoTokenConfig
+    locale: LocaleConfig
+    matrix: ClientMatrix
+) -> mh_types.ExtractResult needs { mh_types.HostServices, std.sys.Clock, std.sys.Env } fails { mh_types.PluginError } {
+    let video_id = parse_video_id(raw_url)?
+    let visitor_data = load_or_bootstrap_visitor_data()
+    let player_pot = resolve_po_token(po_cfg, .Player, video_id, visitor_data, false)
+    let gvs_pot = resolve_po_token(po_cfg, .Gvs, video_id, visitor_data, false)
+    let rebootstrapped = false
+    let warnings: Vec<str> = []
+    let failure_reasons: Vec<str> = []
+    let best_err: Option<mh_types.PluginError> = .None
+    let clients = if matrix.player_clients.is_empty() { ClientMatrix.builtin().player_clients } else { matrix.player_clients.clone() }
+    let extracted_at = std.sys.Clock.now() / 1_000_000_000
+
+    for idx in 0..clients.len() {
+        let client = clients[idx]
+        let res = try fetch_with_client(video_id, client, visitor_data, player_pot, gvs_pot, locale, extracted_at)
+        match res {
+            .Ok((item, client_warnings, resp_vd)) => {
+                if visitor_data.is_none() {
+                    if resp_vd is .Some(vd) {
+                        let _ = try mh_types.HostServices.cache_set(VISITOR_DATA_CACHE_KEY, std.bytes.of_str(vd), VISITOR_DATA_TTL_SECS)
+                    }
+                }
+                if fetch_next_metadata(video_id, visitor_data, locale) is .Some(nm) {
+                    if item.like_count.is_none() { item.like_count = nm.like_count }
+                    if !item.is_live && !nm.chapters.is_empty() {
+                        let chs = nm.chapters
+                        apply_duration_to_chapters(mut chs, item.duration_secs)
+                        if !chs.is_empty() { item.chapters = chs }
+                    }
+                }
+                for w in client_warnings { warnings.push(w.clone()) }
+                return mh_types.ExtractResult { item, warnings }
+            }
+            .Err(err) => {
+                if err is .PoTokenRequired { .. } && !rebootstrapped && idx + 1 < clients.len() {
+                    let _ = try mh_types.HostServices.cache_set(VISITOR_DATA_CACHE_KEY, [], 0)
+                    visitor_data = bootstrap_visitor_data()
+                    rebootstrapped = true
+                    player_pot = resolve_po_token(po_cfg, .Player, video_id, visitor_data, true)
+                    gvs_pot = resolve_po_token(po_cfg, .Gvs, video_id, visitor_data, true)
+                }
+                let msg = "${client.name}: ${err.summary()}"
+                if !err.should_try_next_client() { fail err }
+                warnings.push("fallback after $msg")
+                failure_reasons.push(msg)
+                best_err = .Some(pick_higher_precedence_error(best_err, err))
+            }
+        }
+    }
+
+    if best_err is .Some(err) {
+        if error_precedence(err) >= 3 { fail err }
+    }
+    fail mh_types.PluginError.AllClientsFailed { reasons: failure_reasons }
+}
+
+/// Lazily probes secondary InnerTube clients to recover progressive formats (e.g. itag 18).
+pub fn probe_secondary_formats(
+    mut result: mh_types.ExtractResult
+    po_cfg: PoTokenConfig
+    locale: LocaleConfig
+    matrix: ClientMatrix
+) -> u64 needs { mh_types.HostServices, std.sys.Clock, std.sys.Env } {
+    let tried: Set<str> = []
+    for f in result.item.formats {
+        tried.insert(std.text.ascii_upper_str(f.provenance.client_name))
+    }
+    let visitor_data = load_or_bootstrap_visitor_data()
+    let player_pot = resolve_po_token(po_cfg, .Player, result.item.id, visitor_data, false)
+    let gvs_pot = resolve_po_token(po_cfg, .Gvs, result.item.id, visitor_data, false)
+    let extracted_at = std.sys.Clock.now() / 1_000_000_000
+    let probe_clients = if matrix.progressive_probe_clients.is_empty() {
+        ClientMatrix.builtin().progressive_probe_clients
+    } else {
+        matrix.progressive_probe_clients.clone()
+    }
+    let added: u64 = 0
+    for client in probe_clients {
+        if tried.contains(std.text.ascii_upper_str(client.name)) { continue }
+        let res = try fetch_with_client(result.item.id, client, visitor_data, player_pot, gvs_pot, locale, extracted_at)
+        match res {
+            .Ok((item, cw, _)) => {
+                for w in cw { result.warnings.push(w.clone()) }
+                let found_prog = false
+                for f in item.formats {
+                    if f.is_progressive() { found_prog = true }
+                    result.item.formats.push(f.clone())
+                    added += 1
+                }
+                if found_prog { break }
+            }
+            .Err(err) => {
+                result.warnings.push("secondary probe ${client.name} failed: ${err.summary()}")
+            }
+        }
+    }
+    if added > 0 {
+        disambiguate_format_ids(mut result.item.formats)
+    }
+    added
+}
