@@ -191,7 +191,7 @@ pub fn resolve_output_template(
         if p == ".." || (!is_drive && p.contains(":")) {
             fail mh_types.PluginError.InvalidUrl { message: "output template contains unsafe path component '$p'" }
         }
-        safe_parts.push(p.clone())
+        safe_parts.push(if is_drive { p.clone() } else { mh_dl.sanitize_filename(sanitize_segment(p, opts)) })
     }
     if safe_parts.is_empty() {
         return (".", "media")

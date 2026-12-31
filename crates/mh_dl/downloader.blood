@@ -139,10 +139,16 @@ pub fn download_direct_format(
                     retryable: resp.status >= 500
                 }
             }
-            if resp.header("content-range") is .Some(cr) {
-                if !validate_content_range(cr, start, end_incl, total_len) {
+            match resp.header("content-range") {
+                .Some(cr) => {
+                    if !validate_content_range(cr, start, end_incl, total_len) {
+                        std.sys.Fs.close_quiet(move fd)
+                        fail mh_types.PluginError.CorruptDownload { reason: "invalid Content-Range '$cr'" }
+                    }
+                }
+                .None => {
                     std.sys.Fs.close_quiet(move fd)
-                    fail mh_types.PluginError.CorruptDownload { reason: "invalid Content-Range '$cr'" }
+                    fail mh_types.PluginError.CorruptDownload { reason: "missing Content-Range header on HTTP 206 response" }
                 }
             }
             if resp.body.len() != expected_len {
@@ -212,14 +218,22 @@ pub fn download_direct_format(
             retryable: resp.status >= 500
         }
     }
+    if resp.status == 206 {
+        if resp.header("content-range") is .Some(cr) {
+            if !validate_single_stream_content_range(cr, 0, fmt.content_length ?? 0) {
+                fail mh_types.PluginError.CorruptDownload { reason: "invalid Content-Range '$cr' on single-stream HTTP 206" }
+            }
+        }
+    }
     atomic_write_bytes(part_path, resp.body)?
     let v_try = try verify_file_integrity(part_path, fmt.container, fmt.content_length)
     if v_try is .Err(err) {
         std.sys.Fs.remove(part_path) ?? ()
         fail err
     }
-    atomic_write_bytes(dest_path, resp.body)?
-    std.sys.Fs.remove(part_path) ?? ()
+    std.sys.Fs.rename(part_path, dest_path) catch {
+        std.sys.IoError { kind, path: ep } => fail mh_types.classify_io_error("$ep: $kind", .None)
+    }
     std.sys.Fs.remove(meta_path) ?? ()
     resp.body.len()
 }
@@ -361,15 +375,32 @@ priv fn fetch_hls_key(
     key
 }
 
-priv fn fetch_hls_segments(
+priv fn pick_best_hls_variant(variants: [mh_core.HlsVariant]) -> mh_core.HlsVariant {
+    let best = variants[0].clone()
+    let best_bw = best.bandwidth
+    for i in 1..variants.len() {
+        let bw = variants[i].bandwidth
+        if bw > best_bw {
+            best = variants[i].clone()
+            best_bw = bw
+        }
+    }
+    best
+}
+
+priv fn fetch_hls_segments_to_fd(
     net_cfg: mh_net.NetConfig
     fmt: mh_types.MediaFormat
     segs: [mh_core.HlsSegment]
     last_seq: Option<u64>
-    mut acc: std.bytes.Bytes
-) -> (u64, Option<u64>) needs { http.Client, std.sys.Clock } fails { mh_types.PluginError } {
+    fd: std.os.Fd
+    offset: u64
+    opts: DownloadOptions
+    start_ms: u64
+) -> (u64, Option<u64>, u64) needs { http.Client, std.sys.Fs, std.sys.Clock } fails { mh_types.PluginError } {
     let wrote: u64 = 0
     let cur_last = last_seq
+    let cur_off = offset
     let cached_key_uri = ""
     let cached_key: Option<[u8; 16]> = .None
     for seg in segs {
@@ -382,6 +413,13 @@ priv fn fetch_hls_segments(
             .None
         }
         let sr = fetch_bytes(net_cfg, seg.url, fmt.headers, fmt.send_cookies, rh, 64 * 1024 * 1024)?
+        if sr.status == 403 || sr.status == 410 {
+            fail mh_types.PluginError.Network {
+                message: "HLS segment URL expired (HTTP ${sr.status})"
+                status: .Some(sr.status)
+                retryable: false
+            }
+        }
         if sr.status < 200 || sr.status >= 300 {
             fail mh_types.PluginError.Network {
                 message: "HLS segment HTTP ${sr.status}"
@@ -409,15 +447,32 @@ priv fn fetch_hls_segments(
                 fail mh_types.PluginError.Unavailable { reason: "unsupported HLS encryption method '${k.method}'" }
             }
         }
-        acc.push_bytes(payload)
+        // Stream segment straight to disk + Ordered sync (O(1) RAM, crash-ordered writes)
+        std.sys.Fs.write_at(fd, cur_off, payload) catch {
+            std.sys.IoError { kind, path: ep } => fail mh_types.classify_io_error("$ep: $kind", .None)
+        }
+        std.sys.Fs.sync(fd, .Ordered) catch {
+            std.sys.IoError { kind, path: ep } => fail mh_types.classify_io_error("$ep: $kind", .None)
+        }
+        cur_off += payload.len()
         wrote += payload.len()
         cur_last = .Some(seg.sequence)
+        if opts.rate_limit_bps is .Some(bps) {
+            if bps > 0 {
+                let elapsed_ms = (std.sys.Clock.now() / 1_000_000).saturating_sub(start_ms)
+                let target_ms = (cur_off * 1000) / bps
+                if target_ms > elapsed_ms {
+                    std.sys.Clock.sleep(std.time.Duration { ns: (target_ms - elapsed_ms).to_i64() * 1_000_000 })
+                }
+            }
+        }
     }
-    (wrote, cur_last)
+    (wrote, cur_last, cur_off)
 }
 
-/// Downloads an HLS VOD or live media playlist (supports `#EXT-X-MAP`, `#EXT-X-BYTERANGE`,
-/// `#EXT-X-MEDIA-SEQUENCE` deduplication, and `live_max_duration_secs` / stall timeout).
+/// Downloads an HLS VOD or live media playlist streaming directly to `.part` in O(1) RAM
+/// (supports `#EXT-X-MAP`, `#EXT-X-BYTERANGE`, `#EXT-X-MEDIA-SEQUENCE` deduplication,
+/// highest-bandwidth variant selection, rate limiting, and 403/410 refresh propagation).
 pub fn download_hls_format(
     net_cfg: mh_net.NetConfig
     fmt: mh_types.MediaFormat
@@ -441,14 +496,23 @@ pub fn download_hls_format(
     }
     let body = resp.text()?
     let playlist = mh_core.parse_m3u8(body, resp.final_url)?
+    let poll_url = resp.final_url.clone()
     let media: mh_core.MediaPlaylist = match playlist {
         .Media(m) => m
         .Master(master) => {
             if master.variants.is_empty() {
                 fail mh_types.PluginError.Unavailable { reason: "HLS master playlist has no variants" }
             }
-            let v_url = master.variants[0].url.clone()
-            let r2 = fetch_bytes(net_cfg, v_url, fmt.headers, fmt.send_cookies, .None, 8 * 1024 * 1024)?
+            let best_var = pick_best_hls_variant(master.variants)
+            poll_url = best_var.url.clone()
+            let r2 = fetch_bytes(net_cfg, best_var.url, fmt.headers, fmt.send_cookies, .None, 8 * 1024 * 1024)?
+            if r2.status == 403 || r2.status == 410 {
+                fail mh_types.PluginError.Network {
+                    message: "HLS variant playlist expired (HTTP ${r2.status})"
+                    status: .Some(r2.status)
+                    retryable: false
+                }
+            }
             let p2 = mh_core.parse_m3u8(r2.text()?, r2.final_url)?
             match p2 {
                 .Media(m2) => m2
@@ -463,37 +527,78 @@ pub fn download_hls_format(
         }
     }
 
-    let acc = std.bytes.Bytes.new()
+    let part_path = "$dest_path.part"
+    let fd = std.sys.Fs.open(part_path, .ReadWriteCreateTrunc) catch {
+        std.sys.IoError { kind, path: ep } => fail mh_types.classify_io_error("$ep: $kind", .None)
+    }
+    let started_ms = std.sys.Clock.now() / 1_000_000
+    let total_written: u64 = 0
+
     if media.init_segment_url is .Some(init_url) {
         let range_h: Option<str> = if media.init_segment_byte_range is .Some(br) {
             .Some("bytes=${br.offset}-${br.offset + br.length - 1}")
         } else { .None }
-        let ir = fetch_bytes(net_cfg, init_url, fmt.headers, fmt.send_cookies, range_h, 32 * 1024 * 1024)?
+        let ir_try = try fetch_bytes(net_cfg, init_url, fmt.headers, fmt.send_cookies, range_h, 32 * 1024 * 1024)
+        let ir = match ir_try {
+            .Ok(r) => r
+            .Err(err) => { std.sys.Fs.close_quiet(move fd); std.sys.Fs.remove(part_path) ?? (); fail err }
+        }
         if ir.status < 200 || ir.status >= 300 {
+            std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.remove(part_path) ?? ()
             fail mh_types.PluginError.Network { message: "HLS init segment HTTP ${ir.status}", status: .Some(ir.status), retryable: false }
         }
         let init_payload = ir.body
         if media.init_segment_key is .Some(ik) {
             if std.text.eq_ignore_ascii_case(ik.method, "AES-128") {
                 if ik.uri.clone() is .Some(iu) {
-                    let kb = fetch_hls_key(net_cfg, fmt, iu)?
+                    let kb_try = try fetch_hls_key(net_cfg, fmt, iu)
+                    let kb = match kb_try {
+                        .Ok(k) => k
+                        .Err(err) => { std.sys.Fs.close_quiet(move fd); std.sys.Fs.remove(part_path) ?? (); fail err }
+                    }
                     let iv = ik.iv ?? hls_seq_iv(media.media_sequence)
-                    init_payload = decrypt_aes128_cbc_pkcs7(init_payload, kb, iv)?
+                    let dec_try = try decrypt_aes128_cbc_pkcs7(init_payload, kb, iv)
+                    init_payload = match dec_try {
+                        .Ok(d) => d
+                        .Err(err) => { std.sys.Fs.close_quiet(move fd); std.sys.Fs.remove(part_path) ?? (); fail err }
+                    }
                 }
             }
         }
-        acc.push_bytes(init_payload)
+        let wi_try = try std.sys.Fs.write_at(fd, 0, init_payload)
+        if wi_try is .Err(std.sys.IoError { kind, path: ep }) {
+            std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.remove(part_path) ?? ()
+            fail mh_types.classify_io_error("$ep: $kind", .None)
+        }
+        let _ = try std.sys.Fs.sync(fd, .Ordered)
+        total_written = init_payload.len()
     }
 
     if media.is_endlist {
-        let _ = fetch_hls_segments(net_cfg, fmt, media.segments, .None, mut acc)?
+        let s_try = try fetch_hls_segments_to_fd(net_cfg, fmt, media.segments, .None, fd, total_written, opts, started_ms)
+        match s_try {
+            .Ok((_, _, new_off)) => { total_written = new_off }
+            .Err(err) => {
+                std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.remove(part_path) ?? ()
+                fail err
+            }
+        }
     } else {
-        // Live HLS polling loop honoring live_max_duration_secs & stall timeout
-        let started_ms = std.sys.Clock.now() / 1_000_000
+        // Live HLS polling loop honoring live_max_duration_secs, stall timeout, rate_limit_bps, and 403/410 refresh
         let last_progress_ms = started_ms
         let last_seq: Option<u64> = .None
-        let (_, seq1) = fetch_hls_segments(net_cfg, fmt, media.segments, last_seq, mut acc)?
-        last_seq = seq1
+        let s1_try = try fetch_hls_segments_to_fd(net_cfg, fmt, media.segments, last_seq, fd, total_written, opts, started_ms)
+        match s1_try {
+            .Ok((_, seq1, off1)) => { last_seq = seq1; total_written = off1 }
+            .Err(err) => {
+                std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.remove(part_path) ?? ()
+                fail err
+            }
+        }
         let max_ms = (opts.live_max_duration_secs ?? 60).saturating_mul(1000)
         let stall_ms = (opts.live_stall_timeout_secs ?? 120).saturating_mul(1000)
         let poll_ms = opts.live_poll_interval_ms ?? ((media.target_duration ?? 4.0) * 1000.0).round().to_u64()
@@ -504,25 +609,44 @@ pub fn download_hls_format(
             if now_ms.saturating_sub(started_ms) >= max_ms { break }
             if now_ms.saturating_sub(last_progress_ms) >= stall_ms { break }
             std.sys.Clock.sleep(std.time.Duration { ns: poll_ms.to_i64() * 1_000_000 })
-            let pr = (try fetch_bytes(net_cfg, fmt.url, fmt.headers, fmt.send_cookies, .None, 8 * 1024 * 1024)).ok() ?? continue
+            let pr = (try fetch_bytes(net_cfg, poll_url, fmt.headers, fmt.send_cookies, .None, 8 * 1024 * 1024)).ok() ?? continue
+            if pr.status == 403 || pr.status == 410 {
+                std.sys.Fs.close_quiet(move fd)
+                fail mh_types.PluginError.Network {
+                    message: "live HLS playlist expired (HTTP ${pr.status})"
+                    status: .Some(pr.status)
+                    retryable: false
+                }
+            }
             if pr.status < 200 || pr.status >= 300 { continue }
             let pt = (try pr.text()).ok() ?? continue
             let next_p = (try mh_core.parse_m3u8(pt, pr.final_url)).ok() ?? continue
             let .Media(nm) = next_p else { continue }
-            let (w, s2) = fetch_hls_segments(net_cfg, fmt, nm.segments, last_seq, mut acc)?
-            if w > 0 { last_progress_ms = std.sys.Clock.now() / 1_000_000 }
-            last_seq = s2
+            let s2_try = try fetch_hls_segments_to_fd(net_cfg, fmt, nm.segments, last_seq, fd, total_written, opts, started_ms)
+            match s2_try {
+                .Ok((w, s2, off2)) => {
+                    if w > 0 { last_progress_ms = std.sys.Clock.now() / 1_000_000 }
+                    last_seq = s2
+                    total_written = off2
+                }
+                .Err(err) => {
+                    std.sys.Fs.close_quiet(move fd)
+                    fail err
+                }
+            }
             if nm.is_endlist { break }
         }
     }
 
-    let final_bytes = std.bytes.Bytes.into_vec(move acc)
+    std.sys.Fs.close_quiet(move fd)
     let container_tag = if media.init_segment_url.is_some() { "mp4" } else { "hls" }
-    atomic_write_bytes(dest_path, final_bytes)?
+    std.sys.Fs.rename(part_path, dest_path) catch {
+        std.sys.IoError { kind, path: ep } => fail mh_types.classify_io_error("$ep: $kind", .None)
+    }
     let v_try = try verify_file_integrity(dest_path, container_tag, .None)
     if v_try is .Err(err) {
         std.sys.Fs.remove(dest_path) ?? ()
         fail err
     }
-    final_bytes.len()
+    total_written
 }

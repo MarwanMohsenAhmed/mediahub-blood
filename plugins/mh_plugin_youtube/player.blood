@@ -255,7 +255,8 @@ pub fn extract_video(
                         let _ = try mh_types.HostServices.cache_set(VISITOR_DATA_CACHE_KEY, std.bytes.of_str(vd), VISITOR_DATA_TTL_SECS)
                     }
                 }
-                if fetch_next_metadata(video_id, visitor_data, locale) is .Some(nm) {
+                let next_vd = if resp_vd.is_some() { resp_vd.clone() } else { visitor_data.clone() }
+                if fetch_next_metadata(video_id, next_vd, locale) is .Some(nm) {
                     if item.like_count.is_none() { item.like_count = nm.like_count }
                     if !item.is_live && !nm.chapters.is_empty() {
                         let chs = nm.chapters
@@ -267,12 +268,30 @@ pub fn extract_video(
                 return mh_types.ExtractResult { item, warnings }
             }
             .Err(err) => {
-                if err is .PoTokenRequired { .. } && !rebootstrapped && idx + 1 < clients.len() {
+                if err is .PoTokenRequired { .. } && !rebootstrapped {
                     let _ = try mh_types.HostServices.cache_set(VISITOR_DATA_CACHE_KEY, [], 0)
                     visitor_data = bootstrap_visitor_data()
                     rebootstrapped = true
                     player_pot = resolve_po_token(po_cfg, .Player, video_id, visitor_data, true)
                     gvs_pot = resolve_po_token(po_cfg, .Gvs, video_id, visitor_data, true)
+                    // Retry the triggering client once with the freshly bootstrapped PO token/visitor data.
+                    let retry_res = try fetch_with_client(video_id, client, visitor_data, player_pot, gvs_pot, locale, extracted_at)
+                    if retry_res is .Ok((item, client_warnings, resp_vd)) {
+                        if resp_vd is .Some(vd) {
+                            let _ = try mh_types.HostServices.cache_set(VISITOR_DATA_CACHE_KEY, std.bytes.of_str(vd), VISITOR_DATA_TTL_SECS)
+                        }
+                        let next_vd = if resp_vd.is_some() { resp_vd.clone() } else { visitor_data.clone() }
+                        if fetch_next_metadata(video_id, next_vd, locale) is .Some(nm) {
+                            if item.like_count.is_none() { item.like_count = nm.like_count }
+                            if !item.is_live && !nm.chapters.is_empty() {
+                                let chs = nm.chapters
+                                apply_duration_to_chapters(mut chs, item.duration_secs)
+                                if !chs.is_empty() { item.chapters = chs }
+                            }
+                        }
+                        for w in client_warnings { warnings.push(w.clone()) }
+                        return mh_types.ExtractResult { item, warnings }
+                    }
                 }
                 let msg = "${client.name}: ${err.summary()}"
                 if !err.should_try_next_client() { fail err }
@@ -309,6 +328,10 @@ pub fn probe_secondary_formats(
     } else {
         matrix.progressive_probe_clients.clone()
     }
+    let seen_fmts: Set<str> = []
+    for f in result.item.formats {
+        seen_fmts.insert("${f.format_id}|${f.language ?? ""}|${f.is_drc}")
+    }
     let added: u64 = 0
     for client in probe_clients {
         if tried.contains(std.text.ascii_upper_str(client.name)) { continue }
@@ -319,8 +342,11 @@ pub fn probe_secondary_formats(
                 let found_prog = false
                 for f in item.formats {
                     if f.is_progressive() { found_prog = true }
-                    result.item.formats.push(f.clone())
-                    added += 1
+                    let key = "${f.format_id}|${f.language ?? ""}|${f.is_drc}"
+                    if seen_fmts.insert(key) {
+                        result.item.formats.push(f.clone())
+                        added += 1
+                    }
                 }
                 if found_prog { break }
             }

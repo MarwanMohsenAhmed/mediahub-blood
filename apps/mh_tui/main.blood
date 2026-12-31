@@ -31,10 +31,14 @@ priv fn default_cache_dir() -> str needs { std.sys.Env } {
 }
 
 priv fn env_proxy_override() -> Option<str> needs { std.sys.Env } {
+    let no_proxy_raw = std.sys.Env.var("NO_PROXY") ?? (std.sys.Env.var("no_proxy") ?? "")
+    if no_proxy_raw.trim() == "*" { return .None }
     if std.sys.Env.var("HTTPS_PROXY") is .Some(p) { .Some(p) }
     else if std.sys.Env.var("HTTP_PROXY") is .Some(p) { .Some(p) }
+    else if std.sys.Env.var("ALL_PROXY") is .Some(p) { .Some(p) }
     else if std.sys.Env.var("https_proxy") is .Some(p) { .Some(p) }
     else if std.sys.Env.var("http_proxy") is .Some(p) { .Some(p) }
+    else if std.sys.Env.var("all_proxy") is .Some(p) { .Some(p) }
     else { .None }
 }
 

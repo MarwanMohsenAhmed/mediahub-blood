@@ -79,11 +79,11 @@ priv fn read_ebml_size(data: [u8], pos: u64) -> (u64, bool, u64) fails { MuxErro
     (val, all_ones, pos + len)
 }
 
-priv fn read_element(data: [u8], pos: u64, limit: u64) -> EbmlHeader fails { MuxError } {
+priv fn read_element_capped(data: [u8], pos: u64, limit: u64, enforce_cap: bool) -> EbmlHeader fails { MuxError } {
     if pos >= limit { fail MuxError.Malformed { reason: "past EBML container limit" } }
     let (id, after_id) = read_ebml_id(data, pos)?
     let (size, unknown_size, data_start) = read_ebml_size(data, after_id)?
-    if !unknown_size && size > MAX_WEBM_ELEMENT_BYTES {
+    if enforce_cap && !unknown_size && size > MAX_WEBM_ELEMENT_BYTES {
         fail MuxError.Unsupported { reason: "EBML element exceeds 256 MiB cap" }
     }
     let end_pos: u64 = if unknown_size { limit } else {
@@ -94,6 +94,10 @@ priv fn read_element(data: [u8], pos: u64, limit: u64) -> EbmlHeader fails { Mux
         ep
     }
     EbmlHeader { id, data_start, data_len: end_pos - data_start, unknown_size, end_pos }
+}
+
+priv fn read_element(data: [u8], pos: u64, limit: u64) -> EbmlHeader fails { MuxError } {
+    read_element_capped(data, pos, limit, true)?
 }
 
 priv fn push_ebml_id(mut out: std.bytes.Bytes, id: u64) {
@@ -228,7 +232,7 @@ priv fn parse_webm_input(data: [u8], want_track_type: u64) -> WebmTrackData fail
         fail MuxError.Unsupported { reason: "EBML DocType is not webm" }
     }
 
-    let seg = read_element(data, ebml.end_pos, total)?
+    let seg = read_element_capped(data, ebml.end_pos, total, false)?
     if seg.id != ID_SEGMENT {
         fail MuxError.Malformed { reason: "missing WebM Segment element" }
     }

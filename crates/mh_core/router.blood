@@ -77,21 +77,21 @@ priv fn contains_whitespace(s: str) -> bool {
 pub fn parse_url(raw: str) -> ParsedUrl fails { mh_types.PluginError } {
     let s = raw.trim()
     let scheme_end = s.find("://") catch {
-        std.NotFound => fail mh_types.PluginError.InvalidUrl { message: "$raw: relative URL without a base" }
+        std.NotFound => fail mh_types.PluginError.InvalidUrl { message: "${redact_url(raw)}: relative URL without a base" }
     }
     if scheme_end == 0 {
-        fail mh_types.PluginError.InvalidUrl { message: "$raw: missing URL scheme" }
+        fail mh_types.PluginError.InvalidUrl { message: "${redact_url(raw)}: missing URL scheme" }
     }
     let scheme_slice: view str = s[..scheme_end]
     let scheme = std.text.ascii_lower_str(scheme_slice.to_owned())
     let first = scheme.byte(0)
     if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) {
-        fail mh_types.PluginError.InvalidUrl { message: "$raw: invalid URL scheme" }
+        fail mh_types.PluginError.InvalidUrl { message: "${redact_url(raw)}: invalid URL scheme" }
     }
     for i in 1..scheme.len() {
         let b = scheme.byte(i)
         if !(is_ascii_alnum(b) || b == '+' || b == '-' || b == '.') {
-            fail mh_types.PluginError.InvalidUrl { message: "$raw: invalid URL scheme" }
+            fail mh_types.PluginError.InvalidUrl { message: "${redact_url(raw)}: invalid URL scheme" }
         }
     }
 
@@ -291,7 +291,7 @@ priv fn looks_like_schemeless_url(s: str) -> bool {
 pub fn ensure_http_scheme(parsed: ParsedUrl, original: str) fails { mh_types.PluginError } {
     if parsed.scheme != "http" && parsed.scheme != "https" {
         fail mh_types.PluginError.InvalidUrl {
-            message: "$original: unsupported URL scheme '${parsed.scheme}'"
+            message: "${redact_url(original)}: unsupported URL scheme '${parsed.scheme}'"
         }
     }
 }

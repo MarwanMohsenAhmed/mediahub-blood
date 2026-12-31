@@ -111,4 +111,24 @@ test "selector presets and yt-dlp expression engine rank accurately" {
     assert expr_no_av1 is .Single(f) && f.format_id == "137"
     let expr_exact_ne = select_with_expression("bestvideo[vcodec!=av01.0.08M.08][height<=1080]", fmts, [], .None)?
     assert expr_exact_ne is .Single(f2) && f2.format_id == "137"
+    // Bitrate filters follow yt-dlp kbps convention (160_000 bps == 160 kbps)
+    let expr_abr = select_with_expression("bestaudio[abr>=150]", fmts, [], .None)?
+    assert expr_abr is .Single(a1) && a1.format_id == "251"
+    let expr_abr_cap = select_with_expression("bestaudio[abr<=140]", fmts, [], .None)?
+    assert expr_abr_cap is .Single(a2) && a2.format_id == "140"
+    // Direct higher-bitrate audio (140) must beat HLS default-flagged audio with unknown bitrate (233)
+    let hls_def = mh_types.MediaFormat {
+        format_id: "233"
+        url: "https://example.com/233.m3u8"
+        container: "m4a"
+        audio_codec: .Some("mp4a.40.2")
+        has_audio: true
+        is_hls: true
+        is_default_audio: true
+        provenance: mh_types.FormatProvenance { client_name: "TEST", client_version: "1.0", extracted_at_unix: 1 }
+    }
+    let with_hls = fmts.clone()
+    with_hls.push(hls_def)
+    let m4a_pick = select_with_expression("bestaudio[ext=m4a]", with_hls, [], .None)?
+    assert m4a_pick is .Single(ap) && ap.format_id == "140"
 }

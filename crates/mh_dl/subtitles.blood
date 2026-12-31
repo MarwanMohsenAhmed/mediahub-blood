@@ -28,13 +28,13 @@ pub fn decode_html_entities(input: str) -> str {
                         if ent.starts_with("#x") || ent.starts_with("#X") {
                             let hv: view str = ent[2..]
                             let cp = parse_hex_u64(hv.to_owned()) ?? 0
-                            if cp > 0 && cp <= 0x10ffff {
+                            if cp > 0 && cp <= 0x10ffff && !(cp >= 0xD800 && cp <= 0xDFFF) {
                                 .Some(std.text.from_scalar(cp.to_u32()))
                             } else { .None }
                         } else if ent.starts_with("#") {
                             let dv: view str = ent[1..]
                             let cp = std.num.parse_u64(dv.to_owned()) catch { _ => 0 }
-                            if cp > 0 && cp <= 0x10ffff {
+                            if cp > 0 && cp <= 0x10ffff && !(cp >= 0xD800 && cp <= 0xDFFF) {
                                 .Some(std.text.from_scalar(cp.to_u32()))
                             } else { .None }
                         } else { .None }
@@ -79,17 +79,23 @@ pub fn format_cue_time(ms: u64, comma: bool) -> str {
     "$hs:$ms_s:$ss$sep$fs"
 }
 
-/// Returns true only when `text` looks like WebVTT AND contains at least one cue line (`-->`).
+/// Returns true only when `text` starts with a WebVTT signature AND contains at least one cue timing line.
 pub fn looks_like_webvtt(text: str) -> bool {
-    let has_cue = false
-    for line in text.lines() {
+    let trimmed = text.trim()
+    if !trimmed.starts_with("WEBVTT") { return false }
+    let in_comment = false
+    for line in trimmed.lines() {
         let t = line.trim()
-        if t.contains("-->") {
-            has_cue = true
-            break
+        if t.starts_with("<!--") { in_comment = true }
+        if in_comment {
+            if t.contains("-->") { in_comment = false }
+            continue
+        }
+        if t.contains("-->") && t.contains(":") {
+            return true
         }
     }
-    has_cue
+    false
 }
 
 /// Converts YouTube timedtext `json3` payload into WebVTT (returns `.None` if 0 cues).

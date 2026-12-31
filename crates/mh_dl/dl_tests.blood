@@ -25,15 +25,18 @@ test "sanitize_filename protects reserved names, bidi controls, and path separat
     assert sanitize_filename("   ...") == "media"
 }
 
-test "subtitle empty-cue guard, json3_to_vtt, and vtt_to_srt dedup" {
+test "subtitle empty-cue guard, html comment rejection, surrogate guard, json3_to_vtt, and vtt_to_srt dedup" {
     assert !looks_like_webvtt("WEBVTT\n\n")
-    let j3 = r#"{"events":[{"tStartMs":1000,"dDurationMs":2000,"segs":[{"utf8":"Hello &amp; world"}]}]}"#
+    assert !looks_like_webvtt("<html><!-- captcha --></html>")
+    assert !looks_like_webvtt("<!DOCTYPE html><!-- 12:34 -->")
+    let j3 = r#"{"events":[{"tStartMs":1000,"dDurationMs":2000,"segs":[{"utf8":"Hello &amp; &#xD800; world"}]}]}"#
     let vtt_opt = json3_to_vtt(j3)
     if vtt_opt is .Some(vtt) {
         assert looks_like_webvtt(vtt)
         let srt = vtt_to_srt(vtt)
         assert srt.contains("00:00:01,000 --> 00:00:03,000")
-        assert srt.contains("Hello & world")
+        assert srt.contains("Hello &")
+        assert srt.contains("world")
     } else {
         assert false
     }

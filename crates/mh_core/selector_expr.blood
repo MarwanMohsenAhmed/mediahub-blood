@@ -397,13 +397,13 @@ priv fn filter_matches_raw(f: SelectorFilter, fmt: mh_types.MediaFormat, duratio
         "width" => eval_num_op(fmt.width.map { move x => x.to_f64() }, f.op, f.value)
         "res" => eval_num_op(format_res(fmt), f.op, f.value)
         "fps" => eval_num_op(fmt.fps, f.op, f.value)
-        "br" | "tbr" => eval_num_op(fmt.bitrate_bps.map { move x => x.to_f64() }, f.op, f.value)
+        "br" | "tbr" => eval_num_op(fmt.bitrate_bps.map { move x => x.to_f64() / 1000.0 }, f.op, f.value)
         "abr" => {
-            let v: Option<f64> = if fmt.is_audio_only() { fmt.bitrate_bps.map { move x => x.to_f64() } } else { .None }
+            let v: Option<f64> = if fmt.is_audio_only() { fmt.bitrate_bps.map { move x => x.to_f64() / 1000.0 } } else { .None }
             eval_num_op(v, f.op, f.value)
         }
         "vbr" => {
-            let v: Option<f64> = if fmt.is_video_only() { fmt.bitrate_bps.map { move x => x.to_f64() } } else { .None }
+            let v: Option<f64> = if fmt.is_video_only() { fmt.bitrate_bps.map { move x => x.to_f64() / 1000.0 } } else { .None }
             eval_num_op(v, f.op, f.value)
         }
         "filesize" | "filesize_approx" | "size" => eval_num_op(fmt.content_length.map { move x => x.to_f64() }, f.op, f.value)
@@ -508,8 +508,20 @@ priv fn default_compare(a: mh_types.MediaFormat, b: mh_types.MediaFormat) -> Ord
     let c4 = acodec_rank_expr(b).cmp(acodec_rank_expr(a))
     if !(c4 is .Equal) { return c4 }
 
+    // Prefer non-DRC tracks, higher bitrate, direct HTTPS over HLS, then default audio on ties.
+    if a.is_drc != b.is_drc {
+        return if !a.is_drc { .Less } else { .Greater }
+    }
+
     let c5 = (b.bitrate_bps ?? 0).cmp(a.bitrate_bps ?? 0)
     if !(c5 is .Equal) { return c5 }
+
+    if a.is_hls != b.is_hls {
+        return if !a.is_hls { .Less } else { .Greater }
+    }
+    if a.is_default_audio != b.is_default_audio {
+        return if a.is_default_audio { .Less } else { .Greater }
+    }
 
     let c6 = (b.content_length ?? 0).cmp(a.content_length ?? 0)
     if !(c6 is .Equal) { return c6 }

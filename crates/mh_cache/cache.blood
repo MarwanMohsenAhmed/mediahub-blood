@@ -140,8 +140,15 @@ pub fn DiskCache.purge_expired(c: DiskCache) -> u64 needs { std.sys.Fs, std.sys.
     for entry in entries {
         if !entry.name.ends_with(".cache") { continue }
         let full = std.path.join(c.root_dir, entry.name)
-        let raw = std.sys.Fs.read(full) ?? []
-        if is_expired_header(raw, now_ms) {
+        let expired = match (try std.sys.Fs.open(full, .Read)) {
+            .Ok(fd) => {
+                let hdr = (try std.sys.Fs.read_exact_at(fd, 0, 16)).ok() ?? []
+                std.sys.Fs.close_quiet(move fd)
+                is_expired_header(hdr, now_ms)
+            }
+            .Err(_) => false
+        }
+        if expired {
             std.sys.Fs.remove(full) ?? ()
             removed += 1
         }

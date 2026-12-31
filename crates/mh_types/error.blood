@@ -140,7 +140,7 @@ pub fn PluginError.code(err: PluginError) -> str {
         .DiskLimit { .. } => "DISK_LIMIT"
         .Cache(_) => "CACHE_ERROR"
         .Io { .. } => "IO_ERROR"
-        .MissingDep { .. } => "MISSING_FFMPEG"
+        .MissingDep { dep, .. } => if std.text.eq_ignore_ascii_case(dep, "ffmpeg") { "MISSING_FFMPEG" } else { "MISSING_DEPENDENCY" }
         .Other(_) => "ERROR"
     }
 }
@@ -168,8 +168,8 @@ pub fn PluginError.exit_code(err: PluginError) -> u8 {
 /// User-facing remediation hint for structured CLI errors.
 pub fn PluginError.hint(err: PluginError) -> Option<str> {
     match err {
-        .AgeRestricted(_) => .Some("Supply signed-in cookies via --cookies cookies.txt or --cookies-from-browser firefox.")
-        .AuthRequired(_) => .Some("This media requires authentication. Pass --cookies cookies.txt or --cookies-from-browser.")
+        .AgeRestricted(_) => .Some("Supply signed-in cookies via --cookies cookies.txt.")
+        .AuthRequired(_) => .Some("This media requires authentication. Pass --cookies cookies.txt.")
         .PoTokenRequired { .. } => .Some("YouTube requested a Proof-of-Origin token on this IP. Provide --po-token or --po-token-url (bgutil HTTP).")
         .DecipherRequired { .. } => .Some("All JS-less direct-URL clients returned ciphered streams. Try updating clients_matrix.json or retrying later.")
         .SabrRequired { .. } => .Some("Upstream returned SABR-only streaming URLs, which are not supported yet.")

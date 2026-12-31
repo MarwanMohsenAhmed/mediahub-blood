@@ -295,6 +295,54 @@ GLOBAL OPTIONS:
     std.sys.Stdio.write_out("$text\n") ?? ()
 }
 
+priv fn infer_lang_from_sub_path(path: str, fallback: str) -> str {
+    let norm = path.replace("\\", "/")
+    let fname = match (try norm.rfind("/")) {
+        .Ok(pos) => { let v: view str = norm[(pos + 1)..]; v.to_owned() }
+        .Err(_) => norm
+    }
+    let parts = fname.split(".")
+    if parts.len() >= 3 {
+        let cand = parts[parts.len() - 2]
+        if cand == "auto" && parts.len() >= 4 {
+            return parts[parts.len() - 3].clone()
+        }
+        return cand.clone()
+    }
+    fallback.clone()
+}
+
+priv fn filter_formats_for_prefs(
+    formats: [mh_types.MediaFormat]
+    audio_lang: Option<str>
+    video_pref: mh_core.VideoCodecPref
+) -> Vec<mh_types.MediaFormat> {
+    let out: Vec<mh_types.MediaFormat> = []
+    for f in formats {
+        if video_pref is .AvoidAv1 {
+            let is_av1 = match f.video_codec {
+                .Some(vc) => {
+                    let lo = std.text.ascii_lower_str(vc)
+                    lo.starts_with("av01") || lo.starts_with("av1")
+                }
+                .None => false
+            }
+            if is_av1 && !f.is_audio_only() { continue }
+        }
+        if audio_lang is .Some(want_lang) {
+            if f.is_audio_only() {
+                if f.language is .Some(fl) {
+                    let w = std.text.ascii_lower_str(want_lang)
+                    let l = std.text.ascii_lower_str(fl)
+                    if !(l == w || l.starts_with("$w-")) { continue }
+                }
+            }
+        }
+        out.push(f.clone())
+    }
+    out
+}
+
 priv fn select_stream(
     mut result: mh_types.ExtractResult
     preset_str: str
@@ -302,7 +350,7 @@ priv fn select_stream(
     po_cfg: mh_plugin_youtube.PoTokenConfig
     locale: mh_plugin_youtube.LocaleConfig
     matrix: mh_plugin_youtube.ClientMatrix
-) -> mh_core.SelectedStream needs { mh_types.HostServices, std.sys.Clock, std.sys.Env } fails { mh_types.PluginError } {
+) -> mh_core.SelectedStream needs { mh_types.HostServices, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { mh_types.PluginError } {
     let audio_pref = mh_core.AudioCodecPref.parse(args.audio_codec)?
     let merge_pref = mh_dl.MergeFormat.parse(args.merge_format)?
     if (merge_pref is .Mp4) && (audio_pref is .Auto) {
@@ -318,12 +366,27 @@ priv fn select_stream(
             mh_core.preset_to_expression(preset_str)
         }
         let sort_spec = if args.format_sort is .Some(ss) { mh_core.parse_sort_spec(ss)? } else { [] }
-        let sel = mh_core.select_with_expression(expr, result.item.formats, sort_spec, result.item.duration_secs)?
+        let sel = if (video_pref is .AvoidAv1) || args.audio_lang.is_some() {
+            let filtered = filter_formats_for_prefs(result.item.formats, args.audio_lang, video_pref)
+            if !filtered.is_empty() {
+                match (try mh_core.select_with_expression(expr, filtered, sort_spec, result.item.duration_secs)) {
+                    .Ok(s) => s
+                    .Err(_) => mh_core.select_with_expression(expr, result.item.formats, sort_spec, result.item.duration_secs)?
+                }
+            } else {
+                mh_core.select_with_expression(expr, result.item.formats, sort_spec, result.item.duration_secs)?
+            }
+        } else {
+            mh_core.select_with_expression(expr, result.item.formats, sort_spec, result.item.duration_secs)?
+        }
         return match sel {
             .Single(f) => if f.is_audio_only() { mh_core.SelectedStream.AudioOnly { format: f } } else { mh_core.SelectedStream.Progressive { format: f } }
             .Merge { video, audio } => mh_core.SelectedStream.VideoAndAudio { video, audio }
             .Multiple(fs) => {
                 if fs.is_empty() { fail mh_types.PluginError.Unavailable { reason: "selector matched zero formats" } }
+                if fs.len() > 1 {
+                    std.sys.Stdio.eprintln("warning: selector matched ${fs.len()} formats; downloading first match (${fs[0].format_id})")
+                }
                 mh_core.SelectedStream.Progressive { format: fs[0].clone() }
             }
         }
@@ -551,7 +614,8 @@ priv fn download_single_video(
         for sp in sres.saved {
             saved_subs.push(sp.clone())
             if args.embed_subs {
-                embed_subs_list.push(mh_dl.EmbedSubtitle { path: sp.clone(), lang: args.sub_langs.clone(), title: .None })
+                let track_lang = infer_lang_from_sub_path(sp, args.sub_langs)
+                embed_subs_list.push(mh_dl.EmbedSubtitle { path: sp.clone(), lang: track_lang, title: .None })
             }
         }
     }
@@ -660,8 +724,10 @@ priv fn download_single_video(
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let raw_args = std.os.args()
+        let want_json_early = false
+        for a in raw_args { if a == "--json" { want_json_early = true; break } }
         let args = parse_args(raw_args) catch {
-            e => return emit_error(e, false)
+            e => return emit_error(e, want_json_early)
         }
         if args.show_version {
             std.sys.Stdio.write_out("mhb $VERSION\n") ?? ()
@@ -703,10 +769,15 @@ pub fn main() -> u8 {
         } else {
             mh_net.CookieJar.empty()
         }
-        let env_proxy: Option<str> = if std.sys.Env.var("HTTPS_PROXY") is .Some(p) { .Some(p) }
+        let no_proxy_raw = std.sys.Env.var("NO_PROXY") ?? (std.sys.Env.var("no_proxy") ?? "")
+        let bypass_all = no_proxy_raw.trim() == "*"
+        let env_proxy: Option<str> = if bypass_all { .None }
+            else if std.sys.Env.var("HTTPS_PROXY") is .Some(p) { .Some(p) }
             else if std.sys.Env.var("HTTP_PROXY") is .Some(p) { .Some(p) }
+            else if std.sys.Env.var("ALL_PROXY") is .Some(p) { .Some(p) }
             else if std.sys.Env.var("https_proxy") is .Some(p) { .Some(p) }
             else if std.sys.Env.var("http_proxy") is .Some(p) { .Some(p) }
+            else if std.sys.Env.var("all_proxy") is .Some(p) { .Some(p) }
             else { .None }
         let net_cfg = mh_net.NetConfig {
             timeout_secs: args.socket_timeout
@@ -872,12 +943,26 @@ pub fn main() -> u8 {
                     if is_playlist_or_channel_url(target) {
                         let norm = mh_core.normalize_browse_url(target) catch { e => return emit_error(e, args.json) }
                         let page = mh_plugin_youtube.browse_youtube(norm, .None, locale) catch { e => return emit_error(e, args.json) }
+                        let all_items: Vec<mh_types.MediaCard> = page.items.clone()
+                        let cur_cont = page.continuation.clone()
+                        let seen_cont: Set<str> = []
+                        let max_wanted = args.limit ?? 500
+                        for _ in 0..20 {
+                            if all_items.len() >= max_wanted { break }
+                            let .Some(tok) = cur_cont else { break }
+                            if seen_cont.contains(tok) { break }
+                            seen_cont.insert(tok.clone())
+                            let next_page = (try mh_plugin_youtube.browse_youtube(norm, .Some(tok), locale)).ok() ?? break
+                            if next_page.items.is_empty() { break }
+                            for card in next_page.items { all_items.push(card.clone()) }
+                            cur_cont = next_page.continuation.clone()
+                        }
                         let indices: Vec<u64> = if args.playlist_items is .Some(pi) {
-                            parse_playlist_items(pi, page.items.len()) catch { e => return emit_error(e, args.json) }
+                            parse_playlist_items(pi, all_items.len()) catch { e => return emit_error(e, args.json) }
                         } else {
                             let all: Vec<u64> = []
-                            let cap = args.limit ?? page.items.len()
-                            if cap > page.items.len() { cap = page.items.len() }
+                            let cap = args.limit ?? all_items.len()
+                            if cap > all_items.len() { cap = all_items.len() }
                             for i in 1..=cap { all.push(i) }
                             all
                         }
@@ -886,7 +971,7 @@ pub fn main() -> u8 {
                         let failed: u64 = 0
                         let outcomes: Vec<SingleDownloadOutcome> = []
                         for idx1 in indices {
-                            let card = page.items[idx1 - 1]
+                            let card = all_items[idx1 - 1]
                             let r = try download_single_video(card.url, preset_str, args, net_cfg, po_cfg, locale, matrix, .Some(idx1), page.title)
                             match r {
                                 .Ok(o) => {

@@ -1,33 +1,174 @@
-/// SSRF protection, IP classification, scheme/redirect/loopback validation, and URL redaction.
+/// SSRF protection, canonical IPv4/IPv6 classification, scheme/redirect/loopback validation.
 namespace mh_net
 
-/// Parses a dotted-quad IPv4 literal into `[u8; 4]`.
+/// Parses a single IPv4 integer component in decimal, octal (`0...`), or hex (`0x...`).
+priv fn parse_v4_part(raw: str) -> Option<u64> {
+    if raw.is_empty() { return .None }
+    if raw.starts_with("0x") || raw.starts_with("0X") {
+        if raw.len() <= 2 { return .None }
+        let acc: u64 = 0
+        for i in 2..raw.len() {
+            let b = raw.byte(i)
+            let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+                else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_u64() }
+                else if b >= 'A' && b <= 'F' { (b - 'A' + 10).to_u64() }
+                else { return .None }
+            if acc > (0xFFFF_FFFF >> 4) { return .None }
+            acc = (acc << 4) | d
+        }
+        return .Some(acc)
+    }
+    if raw.len() > 1 && raw.byte(0) == '0' {
+        let acc: u64 = 0
+        for i in 1..raw.len() {
+            let b = raw.byte(i)
+            if b < '0' || b > '7' { return .None }
+            if acc > (0xFFFF_FFFF >> 3) { return .None }
+            acc = (acc << 3) | (b - '0').to_u64()
+        }
+        return .Some(acc)
+    }
+    let acc: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let next = acc.saturating_mul(10).saturating_add((b - '0').to_u64())
+        if next > 0xFFFF_FFFF { return .None }
+        acc = next
+    }
+    .Some(acc)
+}
+
+/// Parses canonical dotted-quad AND legacy POSIX/URL IPv4 forms (`0177.0.0.1`,
+/// `0x7f000001`, `2130706433`, `127.1`, `127.0.1`).
 pub fn parse_ipv4(host: str) -> Option<[u8; 4]> {
+    if host.is_empty() { return .None }
     let parts = host.split(".")
-    if parts.len() != 4 { return .None }
+    let n = parts.len()
+    if n == 0 || n > 4 { return .None }
+    if n == 1 {
+        let v = parse_v4_part(parts[0])?
+        return .Some([
+            ((v >> 24) & 0xff).to_u8(),
+            ((v >> 16) & 0xff).to_u8(),
+            ((v >> 8) & 0xff).to_u8(),
+            (v & 0xff).to_u8()
+        ])
+    }
+    if n == 2 {
+        let a = parse_v4_part(parts[0])?
+        let b = parse_v4_part(parts[1])?
+        if a > 255 || b > 0xFF_FFFF { return .None }
+        return .Some([
+            a.to_u8(),
+            ((b >> 16) & 0xff).to_u8(),
+            ((b >> 8) & 0xff).to_u8(),
+            (b & 0xff).to_u8()
+        ])
+    }
+    if n == 3 {
+        let a = parse_v4_part(parts[0])?
+        let b = parse_v4_part(parts[1])?
+        let c = parse_v4_part(parts[2])?
+        if a > 255 || b > 255 || c > 0xFFFF { return .None }
+        return .Some([a.to_u8(), b.to_u8(), ((c >> 8) & 0xff).to_u8(), (c & 0xff).to_u8()])
+    }
     let out: [u8; 4] = [0; 4]
     for i in 0..4 {
-        let p = parts[i]
-        if p.is_empty() || p.len() > 3 { return .None }
-        for j in 0..p.len() {
-            let b = p.byte(j)
-            if b < '0' || b > '9' { return .None }
-        }
-        let n = std.num.parse_u64(p) catch { _ => return .None }
-        if n > 255 { return .None }
-        out[i] = n.to_u8()
+        let v = parse_v4_part(parts[i])?
+        if v > 255 { return .None }
+        out[i] = v.to_u8()
     }
     .Some(out)
 }
 
-/// Returns true if an IPv4 address is link-local (`169.254/16`), unspecified (`0/8`), or broadcast.
+priv fn parse_hex_group(raw: str) -> Option<u16> {
+    if raw.is_empty() || raw.len() > 4 { return .None }
+    let acc: u32 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let d: u32 = if b >= '0' && b <= '9' { (b - '0').to_u32() }
+            else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_u32() }
+            else if b >= 'A' && b <= 'F' { (b - 'A' + 10).to_u32() }
+            else { return .None }
+        acc = (acc << 4) | d
+    }
+    .Some(acc.to_u16())
+}
+
+priv fn parse_v6_side(side: str) -> Option<Vec<u16>> {
+    let out: Vec<u16> = []
+    if side.is_empty() { return .Some(out) }
+    let parts = side.split(":")
+    for idx in 0..parts.len() {
+        let p = parts[idx]
+        if p.contains(".") {
+            if idx + 1 != parts.len() { return .None }
+            let o = parse_ipv4(p)?
+            out.push(((o[0].to_u16() << 8) | o[1].to_u16()))
+            out.push(((o[2].to_u16() << 8) | o[3].to_u16()))
+        } else {
+            out.push(parse_hex_group(p)?)
+        }
+    }
+    .Some(out)
+}
+
+/// Parses an RFC 4291 IPv6 literal (with `::` compression, leading zeros, and embedded IPv4 tail).
+pub fn parse_ipv6(host: str) -> Option<[u16; 8]> {
+    let t = host.trim()
+    if !t.contains(":") { return .None }
+    // Strip optional zone ID (e.g. `fe80::1%eth0`).
+    let clean = match (try t.find("%")) {
+        .Ok(pct) => { let v: view str = t[..pct]; v.to_owned() }
+        .Err(_) => t.clone()
+    }
+    let out: [u16; 8] = [0; 8]
+    match (try clean.find("::")) {
+        .Ok(dc) => {
+            let left_s = { let lv: view str = clean[..dc]; lv.to_owned() }
+            let right_s = { let rv: view str = clean[(dc + 2)..]; rv.to_owned() }
+            if right_s.contains("::") { return .None }
+            let left = parse_v6_side(left_s)?
+            let right = parse_v6_side(right_s)?
+            if left.len() + right.len() > 7 { return .None }
+            for i in 0..left.len() { out[i] = left[i] }
+            let r_start = 8 - right.len()
+            for i in 0..right.len() { out[r_start + i] = right[i] }
+        }
+        .Err(_) => {
+            let all = parse_v6_side(clean)?
+            if all.len() != 8 { return .None }
+            for i in 0..8 { out[i] = all[i] }
+        }
+    }
+    .Some(out)
+}
+
+priv fn v6_mapped_v4(g: [u16; 8]) -> Option<[u8; 4]> {
+    if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && (g[5] == 0xFFFF || g[5] == 0) {
+        if g[5] == 0 && g[6] == 0 && (g[7] == 0 || g[7] == 1) { return .None }
+        return .Some([
+            ((g[6] >> 8) & 0xff).to_u8(),
+            (g[6] & 0xff).to_u8(),
+            ((g[7] >> 8) & 0xff).to_u8(),
+            (g[7] & 0xff).to_u8()
+        ])
+    }
+    .None
+}
+
+/// Returns true if an IPv4 address is link-local (`169.254/16`), unspecified (`0/8`),
+/// Azure WireServer (`168.63.129.16`), or broadcast.
 pub fn is_always_blocked_v4(o: [u8; 4]) -> bool {
     o[0] == 0
         || (o[0] == 169 && o[1] == 254)
+        || (o[0] == 168 && o[1] == 63 && o[2] == 129 && o[3] == 16)
         || (o[0] == 255 && o[1] == 255 && o[2] == 255 && o[3] == 255)
 }
 
-/// Returns true if an IPv4 address is private, loopback, link-local, CGNAT, multicast, benchmark, or reserved.
+/// Returns true if an IPv4 address is private, loopback, link-local, CGNAT, TEST-NET,
+/// multicast, benchmark, or reserved.
 pub fn is_non_public_v4(o: [u8; 4]) -> bool {
     is_always_blocked_v4(o)
         || o[0] == 127
@@ -36,10 +177,12 @@ pub fn is_non_public_v4(o: [u8; 4]) -> bool {
         || (o[0] == 192 && o[1] == 168)
         || (o[0] == 100 && (o[1] & 0xc0) == 0x40)
         || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
         || o[0] >= 224
 }
 
-/// Strips `[` and `]` around an IPv6 literal if present.
 priv fn strip_brackets(host: str) -> str {
     if host.starts_with("[") && host.ends_with("]") && host.len() >= 2 {
         let inner: view str = host[1..(host.len() - 1)]
@@ -49,17 +192,18 @@ priv fn strip_brackets(host: str) -> str {
     }
 }
 
-/// Returns true if `host` is a literal loopback host (`localhost`, `127.x.x.x`, `[::1]`).
+/// Returns true only for literal numeric loopback hosts (`127.x.x.x`, `[::1]`,
+/// `::ffff:127.x.x.x`). Excludes `"localhost"` so `/etc/hosts` or DNS cannot steer it.
 pub fn is_literal_loopback_host(host: str) -> bool {
     let norm = mh_core.normalize_domain(strip_brackets(host))
-    if norm == "localhost" || norm == "::1" || norm == "0:0:0:0:0:0:0:1" {
-        return true
-    }
-    if norm.starts_with("::ffff:") {
-        let v4_part: view str = norm[7..]
-        if parse_ipv4(v4_part.to_owned()) is .Some(o) {
+    if parse_ipv6(norm) is .Some(g) {
+        if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0 && g[6] == 0 && g[7] == 1 {
+            return true
+        }
+        if v6_mapped_v4(g) is .Some(o) {
             return o[0] == 127
         }
+        return false
     }
     if parse_ipv4(norm) is .Some(o) {
         return o[0] == 127
@@ -70,17 +214,22 @@ pub fn is_literal_loopback_host(host: str) -> bool {
 /// Checks cloud metadata / link-local / unspecified hosts (always blocked regardless of config).
 pub fn is_always_blocked_host(host: str) -> bool {
     let norm = mh_core.normalize_domain(strip_brackets(host))
-    if norm == "metadata.google.internal" || norm == "metadata" || norm == "::" {
+    if norm == "metadata.google.internal" || norm == "metadata" {
         return true
     }
-    if norm.starts_with("fe8") || norm.starts_with("fe9") || norm.starts_with("fea") || norm.starts_with("feb") {
-        if norm.contains(":") { return true }
-    }
-    if norm.starts_with("::ffff:") {
-        let v4_part: view str = norm[7..]
-        if parse_ipv4(v4_part.to_owned()) is .Some(o) {
+    if parse_ipv6(norm) is .Some(g) {
+        // Unspecified `::`
+        if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0 && g[6] == 0 && g[7] == 0 {
+            return true
+        }
+        // Link-local `fe80::/10`
+        if (g[0] & 0xFFC0) == 0xFE80 {
+            return true
+        }
+        if v6_mapped_v4(g) is .Some(o) {
             return is_always_blocked_v4(o)
         }
+        return false
     }
     if parse_ipv4(norm) is .Some(o) {
         return is_always_blocked_v4(o)
@@ -88,26 +237,33 @@ pub fn is_always_blocked_host(host: str) -> bool {
     false
 }
 
-/// Checks private, loopback, link-local, unique-local, multicast, or metadata hosts.
+/// Checks private, loopback, link-local, unique-local, multicast, doc/discard, or metadata hosts.
 pub fn is_private_or_loopback_host(host: str) -> bool {
     if is_always_blocked_host(host) || is_literal_loopback_host(host) {
         return true
     }
     let norm = mh_core.normalize_domain(strip_brackets(host))
-    if norm.ends_with(".localhost") { return true }
-    if norm.contains(":") {
-        if norm.starts_with("fc") || norm.starts_with("fd") || norm.starts_with("ff")
-            || norm.starts_with("fec") || norm.starts_with("fed") || norm.starts_with("fee") || norm.starts_with("fef")
-            || norm.starts_with("64:ff9b:") || norm.starts_with("2002:") || norm.starts_with("2001:0:")
+    if norm == "localhost" || norm.ends_with(".localhost") { return true }
+    if parse_ipv6(norm) is .Some(g) {
+        // ULA `fc00::/7`, multicast `ff00::/8`, deprecated site-local `fec0::/10`
+        if (g[0] & 0xFE00) == 0xFC00 || (g[0] & 0xFF00) == 0xFF00 || (g[0] & 0xFFC0) == 0xFEC0 {
+            return true
+        }
+        // Discard `0100::/64`, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`, Teredo `2001::/32`,
+        // benchmark `2001:2::/48`, documentation `2001:db8::/32`
+        if (g[0] == 0x0100 && g[1] == 0 && g[2] == 0 && g[3] == 0)
+            || (g[0] == 0x0064 && g[1] == 0xFF9B)
+            || g[0] == 0x2002
+            || (g[0] == 0x2001 && g[1] == 0x0000)
+            || (g[0] == 0x2001 && g[1] == 0x0002 && g[2] == 0x0000)
+            || (g[0] == 0x2001 && g[1] == 0x0DB8)
         {
             return true
         }
-        if norm.starts_with("::ffff:") {
-            let v4_part: view str = norm[7..]
-            if parse_ipv4(v4_part.to_owned()) is .Some(o) {
-                return is_non_public_v4(o)
-            }
+        if v6_mapped_v4(g) is .Some(o) {
+            return is_non_public_v4(o)
         }
+        return false
     }
     if parse_ipv4(norm) is .Some(o) {
         return is_non_public_v4(o)

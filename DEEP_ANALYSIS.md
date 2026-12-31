@@ -94,12 +94,12 @@ Plaintext line-delimited ASCII, written atomically before renaming over `<dest>.
 
 1. **Single-stream path missed HTTP `410` URL refresh** (`crates/mh-dl/src/downloader/mod.rs:648-650`): ranged mode and live HLS handled `403 | 410`, but single-stream only matched `403`. **Fixed:** Blood refreshes on both `403` and `410` everywhere.
 2. **Resumed `speed_bps` inflation** (`crates/mh-dl/src/downloader/range.rs:342,369,501,834,850`): divided cumulative bytes (including already-on-disk resumed bytes) by session elapsed time. **Fixed:** tracks `session_bytes` separately from `total_bytes`.
-3. **Unencrypted VOD HLS fragments missed `sync_data()`** (`crates/mh-dl/src/downloader/hls.rs:1132-1161`). **Fixed:** consistent flush+fsync before marking fragment complete.
+3. **Unencrypted VOD HLS fragments missed `sync_data()`** (`crates/mh-dl/src/downloader/hls.rs:1132-1161`). **Status:** Fixed in `mediahub-rs` (added `sync_data().await` before marking complete). In `mediahub-blood`, HLS VOD/live now streams directly to `.part` in O(1) RAM with `sync(.Ordered)` after every segment (segment-level `.part.hls_frags` resume across crashes is not yet ported).
 4. **Archive writer hardcoded `"youtube"`** (`apps/mh-cli/src/cmd_download.rs:647,847`, `main.rs:513`) while reader used `&result.item.plugin_id`. **Fixed:** uses `item.plugin_id` consistently on both read and write.
 5. **WebM `Cluster` blocks preceding `Timecode` got reordered** (`crates/mh-mux/src/webm.rs:468-520`). **Fixed:** preserves original document order when applying cluster timecode.
 6. **WebM `SeekHead` silently skipped when `seek_head.len() == 95`** (`crates/mh-mux/src/webm.rs:856-865`) because `96 - 95 == 1` cannot fit a 2-byte `Void` element. **Fixed:** reserves 128 bytes so `pad >= 2` for standard `SeekHead` sizes (and falls back cleanly only if genuinely oversized).
-7. **MP4 `stsd` encryption scan false-positives on raw byte windows** (`crates/mh-mux/src/mp4.rs:899-905`). **Fixed:** walks actual child box headers inside `stsd` sample entries instead of raw byte scanning.
-8. **Subtitle empty-cue VTT bypass** (`crates/mh-dl/src/downloader/subtitles.rs:248-286,356-365`): `"WEBVTT\n\n"` with zero cues passed `looks_like_webvtt`. **Fixed:** requires at least one timestamp cue line (`-->`).
+7. **MP4 `stsd` encryption scan false-positives on raw byte windows** (`crates/mh-mux/src/mp4.rs:899-905`). **Fixed in Blood:** walks actual child box headers using sample-entry type (`vide` vs `soun`/`mp4a`/`opus`/`fLaC`/`ac-3`/`ec-3`) and audio version (`v0=28B`, `v1=44B`, `v2=64B`) instead of raw byte scanning or fixed offsets.
+8. **Subtitle empty-cue VTT bypass** (`crates/mh-dl/src/downloader/subtitles.rs:248-286,356-365`): `"WEBVTT\n\n"` with zero cues passed `looks_like_webvtt`. **Fixed:** requires leading `WEBVTT`, rejects HTML `<!-- -->` comments, and requires at least one timestamp cue line (`-->` + `:`).
 9. **`ffmpeg` clip cuts did not shift embedded subtitle inputs** (`crates/mh-dl/src/mux.rs:632-648`). **Fixed:** applies `-ss` to embedded subtitle inputs too when clipping.
 10. **PartMeta `resume_key` trim mismatch** (`crates/mh-dl/src/downloader/part_meta.rs:88,124`): `serialize` kept leading/trailing spaces while `parse` trimmed them. **Fixed:** trims in both `serialize` and `parse`.
 11. **`download_sidecar` lacked atomic temp cleanup** (`crates/mh-dl/src/downloader/mod.rs:699-702`). **Fixed:** uses `atomic_write_file` with guaranteed `.tmp` cleanup on failure.
@@ -114,3 +114,4 @@ Plaintext line-delimited ASCII, written atomically before renaming over `<dest>.
 - **No lifetime annotations, zero GC**: 24-byte inline SSO `str`, zero-RC `Vec<T>` / `std.bytes.Bytes`, explicit `mut` / `move` ownership.
 - **Checked arithmetic by default**: prevents silent integer overflow bugs when parsing MP4/WebM binary box sizes, `Content-Range` offsets, and HLS byte ranges.
 - **Built-in `@derive(std.Json)` + zero-copy `std.json.Cursor`**: eliminates manual JSON boilerplate while keeping InnerTube walking strictly non-trapping.
+- **16-byte header-only cache expiry scan** via `std.sys.Fs.open` + `read_exact_at(fd, 0, 16)`.

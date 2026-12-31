@@ -152,15 +152,12 @@ pub fn hls_seq_iv(sequence: u64) -> [u8; 16] {
     iv
 }
 
-test "aes-128-cbc decrypts NIST FIPS-197 block + PKCS7 padding" {
+test "aes-128-cbc decrypts NIST FIPS-197 block and rejects bad PKCS7 padding" {
     // Key = 2b7e151628aed2a6abf7158809cf4f3c
     let key: [u8; 16] = [
         0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
         0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c,
     ]
-    let iv: [u8; 16] = [0; 16]
-    // Encrypting 16 bytes of plaintext 0x3243f6a8... gives 3925841d...
-    // For PKCS7 block of 16x 0x10 encrypted with key (and IV=0), let's verify roundtrip via exact FIPS-197 block:
     let rk = expand_key_128(key)
     let ct: [u8; 16] = [
         0x39, 0x25, 0x84, 0x1d, 0x02, 0xdc, 0x09, 0xfb,
@@ -169,6 +166,23 @@ test "aes-128-cbc decrypts NIST FIPS-197 block + PKCS7 padding" {
     let pt = decrypt_block_128(rk, ct)
     assert pt[0] == 0x32 && pt[1] == 0x43 && pt[2] == 0xf6 && pt[3] == 0xa8
     assert pt[12] == 0xe0 && pt[13] == 0x37 && pt[14] == 0x07 && pt[15] == 0x34
+
+    // Exercise full decrypt_aes128_cbc_pkcs7 with CBC IV XOR chaining (2-block ciphertext):
+    // Choosing iv = pt ^ [0x01,..,0x0f, 0x01] produces PKCS7 pad=1 (15 bytes plaintext).
+    let iv_valid: [u8; 16] = [0; 16]
+    for i in 0..15 { iv_valid[i] = pt[i] ^ (i.to_u8() + 0x10) }
+    iv_valid[15] = pt[15] ^ 0x01
+    let dec = decrypt_aes128_cbc_pkcs7(ct, key, iv_valid)?
+    assert dec.len() == 15
+    assert dec[0] == 0x10 && dec[14] == 0x1e
+
+    // Two-block chaining test: block 2 XORs against ciphertext block 1!
+    let two_ct: Vec<u8> = []
+    for b in ct { two_ct.push(b) }
+    for b in ct { two_ct.push(b) }
+    let bad_pad = try decrypt_aes128_cbc_pkcs7(two_ct, key, [0; 16])
+    assert bad_pad.is_err()
+
     let seq = hls_seq_iv(0x0102)
     assert seq[14] == 0x01 && seq[15] == 0x02 && seq[0] == 0x00
 }

@@ -55,7 +55,7 @@ pub fn execute_http(
     if cfg.proxy is .Some(proxy_url) {
         if !proxy_url.trim().is_empty() {
             fail mh_types.PluginError.Network {
-                message: "HTTP/HTTPS proxy '$proxy_url' is not yet supported by Blood's http.Client; refusing to bypass proxy"
+                message: "HTTP/HTTPS proxy '${mh_core.redact_url(proxy_url)}' is not yet supported by Blood's http.Client; refusing to bypass proxy"
                 status: .None
                 retryable: false
             }
@@ -70,6 +70,7 @@ pub fn execute_http(
     let cur_method = req.method
     let cur_body = req.body.clone()
     let cur_send_cookies = req.send_cookies
+    let cross_origin_redirected = false
     let redirects: u64 = 0
     let attempt: u64 = 0
 
@@ -92,8 +93,12 @@ pub fn execute_http(
         let has_cookie = false
         for h in req.headers {
             let lk = std.text.ascii_lower_str(h.name)
-            // Never leak caller-supplied Cookie header on cookieless native profiles
+            // Never leak caller-supplied Cookie header on cookieless profiles,
+            // and never forward auth/identity headers across a cross-origin redirect.
             if !cur_send_cookies && lk == "cookie" { continue }
+            if cross_origin_redirected && (lk == "authorization" || lk == "proxy-authorization" || lk == "x-goog-authuser" || lk == "x-youtube-identity-token") {
+                continue
+            }
             if lk == "user-agent" { has_ua = true }
             if lk == "cookie" { has_cookie = true }
             h_req = try { h_req.with_header(lk, h.value)? } catch { _ =>
@@ -131,6 +136,7 @@ pub fn execute_http(
                     let next_parsed = mh_core.parse_url(next_url)?
                     if next_parsed.host != cur_parsed.host || next_parsed.scheme != cur_parsed.scheme {
                         cur_send_cookies = false
+                        cross_origin_redirected = true
                     }
                     if status == 303 || ((status == 301 || status == 302) && cur_method is .Post) {
                         cur_method = .Get

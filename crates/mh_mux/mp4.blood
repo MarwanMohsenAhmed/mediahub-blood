@@ -87,21 +87,31 @@ priv fn check_stsd_unencrypted(stsd_payload: [u8]) fails { MuxError } {
         if is_tag(entry, BOX_ENCV) || is_tag(entry, BOX_ENCA) {
             fail MuxError.Unsupported { reason: "encrypted MP4 sample entry requires ffmpeg" }
         }
-        // Standard visual sample entry header is 78 bytes; audio is 28 bytes (or 44/64 for v1/v2).
-        // Inspect trailing boxes conservatively after checking exact known offsets.
-        let sub_start_candidates: [u64; 3] = [entry.payload_start + 78, entry.payload_start + 28, entry.payload_start + 44]
-        for cand in sub_start_candidates {
-            if cand + 8 <= entry.end_pos {
-                let try_p: u64 = cand
-                while try_p + 8 <= entry.end_pos {
-                    let s32 = read_be_u32(stsd_payload, try_p).to_u64()
-                    if s32 < 8 || try_p + s32 > entry.end_pos { break }
-                    if slice_eq4(stsd_payload, try_p + 4, BOX_SINF) {
-                        fail MuxError.Unsupported { reason: "encrypted MP4 sinf box requires ffmpeg" }
-                    }
-                    try_p += s32
-                }
+        // Derive child-box start from entry type & audio version (ISO/IEC 14496-12):
+        // VisualSampleEntry = 78B; AudioSampleEntry v0 = 28B, v1 = 44B, v2 = 64B.
+        let is_audio_entry = is_tag(entry, BOX_SOUN)
+            || is_tag(entry, b"mp4a")
+            || is_tag(entry, b"opus")
+            || is_tag(entry, b"Opus")
+            || is_tag(entry, b"fLaC")
+            || is_tag(entry, b"ac-3")
+            || is_tag(entry, b"ec-3")
+        let header_len: u64 = if is_audio_entry {
+            let ver: u32 = if entry.payload_start + 10 <= entry.end_pos {
+                read_be_u16(stsd_payload, entry.payload_start + 8).to_u32()
+            } else { 0 }
+            if ver == 2 { 64 } else if ver == 1 { 44 } else { 28 }
+        } else {
+            78
+        }
+        let child_p: u64 = entry.payload_start + header_len
+        while child_p + 8 <= entry.end_pos {
+            let s32 = read_be_u32(stsd_payload, child_p).to_u64()
+            if s32 < 8 || child_p + s32 > entry.end_pos { break }
+            if slice_eq4(stsd_payload, child_p + 4, BOX_SINF) {
+                fail MuxError.Unsupported { reason: "encrypted MP4 sinf box requires ffmpeg" }
             }
+            child_p += s32
         }
         pos = entry.end_pos
     }
@@ -591,14 +601,23 @@ priv fn build_trak(
     let tk_dur_ms = (t.duration_mdhd.to_f64() * OUTPUT_MOVIE_TIMESCALE.to_f64() / t.mdhd_timescale.to_f64()).round().to_u64()
     let _ = movie_dur_ms
 
-    // tkhd (v0)
-    let tkhd = std.bytes.Bytes.with_capacity(84)
-    tkhd.push_u32_be(3) // version=0, flags=enabled|in_movie
-    tkhd.push_u32_be(0) // creation_time
-    tkhd.push_u32_be(0) // mod_time
-    tkhd.push_u32_be(track_id)
-    tkhd.push_u32_be(0) // reserved
-    tkhd.push_u32_be(tk_dur_ms.to_u32())
+    // tkhd (v0 when duration <= u32::MAX, else v1 64-bit)
+    let tkhd = std.bytes.Bytes.with_capacity(96)
+    if tk_dur_ms > std.u32.MAX.to_u64() {
+        tkhd.push_u32_be(0x01000003) // version=1, flags=enabled|in_movie
+        tkhd.push_u64_be(0) // creation_time
+        tkhd.push_u64_be(0) // mod_time
+        tkhd.push_u32_be(track_id)
+        tkhd.push_u32_be(0) // reserved
+        tkhd.push_u64_be(tk_dur_ms)
+    } else {
+        tkhd.push_u32_be(3) // version=0, flags=enabled|in_movie
+        tkhd.push_u32_be(0) // creation_time
+        tkhd.push_u32_be(0) // mod_time
+        tkhd.push_u32_be(track_id)
+        tkhd.push_u32_be(0) // reserved
+        tkhd.push_u32_be(tk_dur_ms.to_u32())
+    }
     tkhd.push_u64_be(0) // reserved[2]
     tkhd.push_u16_be(0) // layer
     tkhd.push_u16_be(0) // alternate_group
@@ -608,13 +627,21 @@ priv fn build_trak(
     tkhd.push_u32_be(t.width_fixed)
     tkhd.push_u32_be(t.height_fixed)
 
-    // mdhd (v0)
-    let mdhd = std.bytes.Bytes.with_capacity(24)
-    mdhd.push_u32_be(0)
-    mdhd.push_u32_be(0)
-    mdhd.push_u32_be(0)
-    mdhd.push_u32_be(t.mdhd_timescale)
-    mdhd.push_u32_be(t.duration_mdhd.to_u32())
+    // mdhd (v0 when duration <= u32::MAX, else v1 64-bit)
+    let mdhd = std.bytes.Bytes.with_capacity(36)
+    if t.duration_mdhd > std.u32.MAX.to_u64() {
+        mdhd.push_u32_be(0x01000000)
+        mdhd.push_u64_be(0)
+        mdhd.push_u64_be(0)
+        mdhd.push_u32_be(t.mdhd_timescale)
+        mdhd.push_u64_be(t.duration_mdhd)
+    } else {
+        mdhd.push_u32_be(0)
+        mdhd.push_u32_be(0)
+        mdhd.push_u32_be(0)
+        mdhd.push_u32_be(t.mdhd_timescale)
+        mdhd.push_u32_be(t.duration_mdhd.to_u32())
+    }
     mdhd.push_u16_be(t.mdhd_lang)
     mdhd.push_u16_be(0)
 
@@ -732,12 +759,20 @@ priv fn build_moov(
     let a_ms = (a.duration_mdhd.to_f64() * OUTPUT_MOVIE_TIMESCALE.to_f64() / a.mdhd_timescale.to_f64()).round().to_u64()
     let movie_ms = if v_ms > a_ms { v_ms } else { a_ms }
 
-    let mvhd = std.bytes.Bytes.with_capacity(100)
-    mvhd.push_u32_be(0)
-    mvhd.push_u32_be(0)
-    mvhd.push_u32_be(0)
-    mvhd.push_u32_be(OUTPUT_MOVIE_TIMESCALE.to_u32())
-    mvhd.push_u32_be(movie_ms.to_u32())
+    let mvhd = std.bytes.Bytes.with_capacity(112)
+    if movie_ms > std.u32.MAX.to_u64() {
+        mvhd.push_u32_be(0x01000000) // version=1
+        mvhd.push_u64_be(0)
+        mvhd.push_u64_be(0)
+        mvhd.push_u32_be(OUTPUT_MOVIE_TIMESCALE.to_u32())
+        mvhd.push_u64_be(movie_ms)
+    } else {
+        mvhd.push_u32_be(0) // version=0
+        mvhd.push_u32_be(0)
+        mvhd.push_u32_be(0)
+        mvhd.push_u32_be(OUTPUT_MOVIE_TIMESCALE.to_u32())
+        mvhd.push_u32_be(movie_ms.to_u32())
+    }
     mvhd.push_u32_be(0x00010000) // rate 1.0
     mvhd.push_u16_be(0x0100)     // volume 1.0
     mvhd.push_u16_be(0)

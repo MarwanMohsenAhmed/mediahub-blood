@@ -29,8 +29,20 @@ test "ssrf validator blocks metadata, private IPs, file scheme, downgrades, and 
     assert (try validate_request_url("http://100.64.0.1/", true, true)).is_err()
     assert (try validate_request_url("http://10.0.0.1/", true, true)).is_err()
     assert (try validate_request_url("http://127.0.0.1.evil.com/", true, true)).is_ok()
-    // Note: DNS rebinding domains like 127.0.0.1.nip.io are blocked at connect time by
-    // http.Client.Reactor (allow_private_ips: false) after DNS resolution.
+    // Non-canonical IPv6 & octal/hex/integer/shorthand IPv4 SSRF bypasses
+    assert (try validate_request_url("http://[::ffff:a9fe:a9fe]/latest/meta-data", false, true)).is_err()
+    assert (try validate_request_url("http://[0:0:0:0:0:0:0:0001]:8080/", true, false)).is_err()
+    assert (try validate_request_url("http://[::0:1]:8080/", true, false)).is_err()
+    assert (try validate_request_url("http://[0:0:0:0:0:ffff:127.0.0.1]/", true, false)).is_err()
+    assert (try validate_request_url("http://0177.0.0.1/", true, false)).is_err()
+    assert (try validate_request_url("http://0x7f000001/", true, false)).is_err()
+    assert (try validate_request_url("http://2130706433/", true, false)).is_err()
+    assert (try validate_request_url("http://127.1/", true, false)).is_err()
+    assert (try validate_request_url("http://168.63.129.16/", false, true)).is_err()
+    assert (try validate_request_url("http://192.0.2.1/", true, true)).is_err()
+    assert (try validate_request_url("http://[2001:db8::1]/", true, true)).is_err()
+    // DNS-steerable `localhost` must not bypass private-IP checks
+    assert (try validate_request_url("http://localhost:4416/get_pot", true, true)).is_err()
     assert (try validate_redirect_hop("https://example.com/a", "http://example.com/b", true)).is_err()
     assert (try validate_redirect_hop("https://example.com/a", "https://192.168.1.1/admin", true)).is_err()
     assert parse_capped_retry_after(.Some("120")) == .Some(30)

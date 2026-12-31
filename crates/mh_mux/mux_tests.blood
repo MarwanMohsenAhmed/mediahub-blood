@@ -1,0 +1,117 @@
+/// Unit tests for mh_mux (MP4/fMP4 stsd encryption parsing, v1 64-bit box headers,
+/// WebM EBML VINT decoding & >256 MiB Segment cap lift).
+namespace mh_mux
+
+priv fn mk_box(tag: [u8; 4], payload: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8 + payload.len())
+    b.push_u32_be((8 + payload.len()).to_u32())
+    push_fourcc(mut b, tag)
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "check_stsd_unencrypted handles visual, audio v0/v1/v2, encv, enca, and sinf without false positives" {
+    // 1. Clean VisualSampleEntry (`avc1`) whose codec config bytes happen to contain "sinf"
+    let avc_body = std.bytes.Bytes.with_capacity(110)
+    for _ in 0..78 { avc_body.push_byte(0) } // 78-byte VisualSampleEntry header
+    let avcc = mk_box(b"avcC", b"abcdsinfefgh")
+    avc_body.push_bytes(avcc)
+    let entry_avc = mk_box(b"avc1", avc_body.view_of())
+    let stsd_avc = std.bytes.Bytes.new()
+    stsd_avc.push_u32_be(0); stsd_avc.push_u32_be(1); stsd_avc.push_bytes(entry_avc)
+    assert (try check_stsd_unencrypted(stsd_avc.view_of())).is_ok()
+
+    // 2. VisualSampleEntry with real `sinf` child box MUST fail Unsupported
+    let avc_enc_body = std.bytes.Bytes.new()
+    for _ in 0..78 { avc_enc_body.push_byte(0) }
+    avc_enc_body.push_bytes(mk_box(b"sinf", b"\x00\x00\x00\x00"))
+    let stsd_sinf = std.bytes.Bytes.new()
+    stsd_sinf.push_u32_be(0); stsd_sinf.push_u32_be(1); stsd_sinf.push_bytes(mk_box(b"avc1", avc_enc_body.view_of()))
+    assert (try check_stsd_unencrypted(stsd_sinf.view_of())).is_err()
+
+    // 3. Direct `encv` / `enca` entry MUST fail Unsupported
+    let stsd_encv = std.bytes.Bytes.new()
+    stsd_encv.push_u32_be(0); stsd_encv.push_u32_be(1); stsd_encv.push_bytes(mk_box(b"encv", avc_body.view_of()))
+    assert (try check_stsd_unencrypted(stsd_encv.view_of())).is_err()
+
+    // 4. AudioSampleEntry v2 (64-byte header) with real `sinf` child box MUST fail Unsupported
+    let aud_v2 = std.bytes.Bytes.new()
+    for _ in 0..8 { aud_v2.push_byte(0) }
+    aud_v2.push_u16_be(2) // version = 2
+    for _ in 10..64 { aud_v2.push_byte(0) }
+    aud_v2.push_bytes(mk_box(b"sinf", b"\x00\x00\x00\x00"))
+    let stsd_aud_v2 = std.bytes.Bytes.new()
+    stsd_aud_v2.push_u32_be(0); stsd_aud_v2.push_u32_be(1); stsd_aud_v2.push_bytes(mk_box(b"mp4a", aud_v2.view_of()))
+    assert (try check_stsd_unencrypted(stsd_aud_v2.view_of())).is_err()
+}
+
+test "ebml size vint handles unknown 8-byte sentinel and uncapped segment > 256 MiB" {
+    let unk: [u8; 8] = [0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+    let (_, is_unk, after) = read_ebml_size(unk, 0)?
+    assert is_unk && after == 8
+
+    // Segment ID 0x18538067 with known size 300 MiB (0x12C00000)
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_u32_be(0x18538067)
+    hdr.push_byte(0x01) // 8-byte VINT (marker bit at bit 0)
+    hdr.push_byte(0x00); hdr.push_byte(0x00); hdr.push_byte(0x00)
+    hdr.push_byte(0x12); hdr.push_byte(0xC0); hdr.push_byte(0x00); hdr.push_byte(0x00)
+    let hv = hdr.view_of()
+    let big_limit: u64 = 400 * 1024 * 1024
+    // Capped call rejects > 256 MiB
+    assert (try read_element_capped(hv, 0, big_limit, true)).is_err()
+    // Uncapped top-level Segment call accepts > 256 MiB
+    let seg = read_element_capped(hv, 0, big_limit, false)?
+    assert seg.id == ID_SEGMENT && seg.data_len == 0x12C00000
+
+    // Size VINT encoding avoids reserved all-ones value for 127
+    let sb = std.bytes.Bytes.new()
+    push_ebml_size(mut sb, 0x7f)
+    assert sb.len() == 2
+}
+
+test "build_moov emits v1 64-bit durations when duration exceeds u32 max" {
+    let long_dur_ms: u64 = 5_000_000_000 // > 4,294,967,295 (u32::MAX)
+    let id_mtx: [u8; 36] = [
+        0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0,
+    ]
+    let v = ParsedMp4Track {
+        is_video: true
+        mdhd_timescale: 1000
+        duration_mdhd: long_dur_ms
+        mdhd_lang: 0x55c4
+        matrix: id_mtx
+        width_fixed: 1280 << 16
+        height_fixed: 720 << 16
+        stsd_box: mk_box(b"stsd", b"\x00\x00\x00\x00\x00\x00\x00\x00")
+        stts: []
+        ctts: []
+        ctts_signed: false
+        stss: []
+        samples: []
+    }
+    let a = ParsedMp4Track {
+        is_video: false
+        mdhd_timescale: 1000
+        duration_mdhd: 1000
+        mdhd_lang: 0x55c4
+        matrix: id_mtx
+        width_fixed: 0
+        height_fixed: 0
+        stsd_box: mk_box(b"stsd", b"\x00\x00\x00\x00\x00\x00\x00\x00")
+        stts: []
+        ctts: []
+        ctts_signed: false
+        stss: []
+        samples: []
+    }
+    let moov = build_moov(v, a, 128, 256, false)
+    let moov_box = read_box_at(moov, 0, moov.len())?
+    let mvhd_box = read_box_at(moov, moov_box.payload_start, moov_box.end_pos)?
+    assert is_tag(mvhd_box, BOX_MVHD)
+    // FullBox version byte == 1 for 64-bit duration
+    assert moov[mvhd_box.payload_start] == 1
+    assert read_be_u64(moov, mvhd_box.payload_start + 24) == long_dur_ms
+}

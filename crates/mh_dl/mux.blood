@@ -279,24 +279,34 @@ pub fn mux_video_audio(
         if native_kind == 1 {
             let r = try mh_mux.merge_webm(video_path, audio_path, tmp_out)
             if r is .Ok(_) {
-                let data = std.sys.Fs.read(tmp_out) catch { _ => [] }
-                std.sys.Fs.remove(tmp_out) ?? ()
-                if !data.is_empty() {
-                    atomic_write_bytes(out_path, data)?
+                let st_len: u64 = if (try std.sys.Fs.stat(tmp_out)) is .Ok(st) { st.len } else { 0 }
+                if st_len > 0 {
+                    std.sys.Fs.rename(tmp_out, out_path) catch {
+                        std.sys.IoError { kind, path } => {
+                            std.sys.Fs.remove(tmp_out) ?? ()
+                            fail mh_types.classify_io_error("$path: $kind", .None)
+                        }
+                    }
                     return
                 }
+                std.sys.Fs.remove(tmp_out) ?? ()
             } else {
                 std.sys.Fs.remove(tmp_out) ?? ()
             }
         } else if native_kind == 2 {
             let r = try mh_mux.merge_mp4(video_path, audio_path, tmp_out)
             if r is .Ok(_) {
-                let data = std.sys.Fs.read(tmp_out) catch { _ => [] }
-                std.sys.Fs.remove(tmp_out) ?? ()
-                if !data.is_empty() {
-                    atomic_write_bytes(out_path, data)?
+                let st_len: u64 = if (try std.sys.Fs.stat(tmp_out)) is .Ok(st) { st.len } else { 0 }
+                if st_len > 0 {
+                    std.sys.Fs.rename(tmp_out, out_path) catch {
+                        std.sys.IoError { kind, path } => {
+                            std.sys.Fs.remove(tmp_out) ?? ()
+                            fail mh_types.classify_io_error("$path: $kind", .None)
+                        }
+                    }
                     return
                 }
+                std.sys.Fs.remove(tmp_out) ?? ()
             } else {
                 std.sys.Fs.remove(tmp_out) ?? ()
             }
@@ -411,14 +421,12 @@ pub fn mux_video_audio(
         std.sys.Fs.remove(tmp_out) ?? ()
         fail err
     }
-    let muxed = std.sys.Fs.read(tmp_out) catch {
+    std.sys.Fs.rename(tmp_out, out_path) catch {
         std.sys.IoError { kind, path } => {
             std.sys.Fs.remove(tmp_out) ?? ()
             fail mh_types.classify_io_error("$path: $kind", .None)
         }
     }
-    std.sys.Fs.remove(tmp_out) ?? ()
-    atomic_write_bytes(out_path, muxed)?
 }
 
 /// Remuxes/clips/transcodes a single media stream (audio-only or progressive).
@@ -445,15 +453,38 @@ pub fn remux_single_with_extras(
         next_idx += 1
     }
     let meta_path: Option<str> = .None
-    if !extras.chapters.is_empty() {
-        let mp = "$out_path.ffmeta.${std.sys.Clock.now()}.txt"
-        atomic_write_bytes(mp, std.bytes.of_str(build_ffmetadata_chapters(extras.chapters)))?
-        args.push("-i"); args.push(safe_path_arg(mp))
-        meta_path = .Some(mp)
+    if !extras.chapters.is_empty() || !extras.subtitles.is_empty() {
         args.push("-map"); args.push("0")
         for si in 0..extras.subtitles.len() { args.push("-map"); args.push("${si + 1}:0") }
-        args.push("-map_metadata"); args.push("$next_idx")
-        args.push("-map_chapters"); args.push("$next_idx")
+    }
+    if !extras.chapters.is_empty() {
+        let shifted_chs: Vec<mh_types.Chapter> = if extras.section is .Some(sec) {
+            if sec.start_secs is .Some(off) {
+                let s_off = off.round().to_u64()
+                let e_cap: Option<u64> = sec.end_secs.map { move e => e.round().to_u64() }
+                let tmp_ch: Vec<mh_types.Chapter> = []
+                for ch in extras.chapters {
+                    if ch.end_secs is .Some(ce) { if ce <= s_off { continue } }
+                    if e_cap is .Some(ec) { if ch.start_secs >= ec { continue } }
+                    let ns: u64 = if ch.start_secs > s_off { ch.start_secs - s_off } else { 0 }
+                    let ne: Option<u64> = match (ch.end_secs, e_cap) {
+                        (.Some(ce), .Some(ec)) => .Some((if ce < ec { ce } else { ec }).saturating_sub(s_off))
+                        (.Some(ce), .None) => .Some(ce.saturating_sub(s_off))
+                        _ => .None
+                    }
+                    tmp_ch.push(mh_types.Chapter { title: ch.title.clone(), start_secs: ns, end_secs: ne })
+                }
+                tmp_ch
+            } else { extras.chapters.clone() }
+        } else { extras.chapters.clone() }
+        if !shifted_chs.is_empty() {
+            let mp = "$out_path.ffmeta.${std.sys.Clock.now()}.txt"
+            atomic_write_bytes(mp, std.bytes.of_str(build_ffmetadata_chapters(shifted_chs)))?
+            args.push("-i"); args.push(safe_path_arg(mp))
+            meta_path = .Some(mp)
+            args.push("-map_metadata"); args.push("$next_idx")
+            args.push("-map_chapters"); args.push("$next_idx")
+        }
     }
     if audio_only { args.push("-vn") }
     if extras.section is .Some(sec) {
@@ -490,12 +521,10 @@ pub fn remux_single_with_extras(
         std.sys.Fs.remove(tmp_out) ?? ()
         fail err
     }
-    let data = std.sys.Fs.read(tmp_out) catch {
+    std.sys.Fs.rename(tmp_out, out_path) catch {
         std.sys.IoError { kind, path } => {
             std.sys.Fs.remove(tmp_out) ?? ()
             fail mh_types.classify_io_error("$path: $kind", .None)
         }
     }
-    std.sys.Fs.remove(tmp_out) ?? ()
-    atomic_write_bytes(out_path, data)?
 }
