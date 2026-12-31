@@ -1,0 +1,79 @@
+/// Headless `tui.TestApp` tests for `mhb-tui` (Arabic glyph shaping + BiDi,
+/// intro screen, all 5 tabs, SQ batch queue, and settings toggles).
+namespace mh_tui
+
+test "arabic shaping leaves ASCII unchanged and reshapes Arabic + mixed strings" {
+    assert shape_display("Hello Rust 1080p", true) == "Hello Rust 1080p"
+    assert shape_display("تجربة", false) == "تجربة"
+    let shaped = shape_display("تجربة", true)
+    assert shaped != "تجربة"
+    assert !shaped.is_empty()
+    let has_pres = false
+    for ch in shaped.chars() {
+        let cp: u32 = ch
+        if (cp >= 0xFB50 && cp <= 0xFDFF) || (cp >= 0xFE70 && cp <= 0xFEFF) {
+            has_pres = true
+            break
+        }
+    }
+    assert has_pres
+    let mixed = shape_display("Claude تجربة", true)
+    assert mixed.contains("Claude")
+}
+
+test "lam-alef ligature collapses cleanly" {
+    let ligs = arabic_reshape("لا")
+    assert ligs.len() == 1
+    assert ligs[0] == 0xFEFB
+}
+
+test "splash intro renders and dismisses cleanly" {
+    let s = AppState {}
+    let app = tui.TestApp.new<AppMsg>(100, 30)
+    app.draw { mut v => draw_app(s, mut v) }
+    assert app.contains("BLOOD 0.0.28")
+    let _ = update_state(mut s, .DismissIntro)
+    app.draw { mut v => draw_app(s, mut v) }
+    assert app.contains("1 Search/URL")
+    assert app.contains("5 Settings")
+}
+
+test "all 5 tabs render with Arabic results, SQ workflow, and settings toggles" {
+    let s = AppState { intro_ticks_left: 0, search_input: "الوايلي" }
+    s.results.push(mh_types.MediaCard {
+        id: "2lr2_CwZLeM"
+        plugin_id: "youtube"
+        kind: .Video
+        url: "https://www.youtube.com/watch?v=2lr2_CwZLeM"
+        title: "El Waili - Dawly | الوايلي"
+        channel_name: .Some("El Waili")
+        duration_text: .Some("3:17")
+        view_count_text: .Some("15M views")
+    })
+    let app = tui.TestApp.new<AppMsg>(110, 32)
+    app.draw { mut v => draw_app(s, mut v) }
+    assert app.contains("El Waili")
+
+    // Add to SQ, switch to SQ, verify item, clear
+    let _ = update_state(mut s, AppMsg.AddCardToSq { index: 0 })
+    let _ = update_state(mut s, AppMsg.SwitchTab { tab: .Sq })
+    app.draw { mut v => draw_app(s, mut v) }
+    assert app.contains("Staging Queue (1 item(s))")
+    assert app.contains("Download All")
+
+    // Queue tab
+    let _ = update_state(mut s, AppMsg.SwitchTab { tab: .Queue })
+    app.draw { mut v => draw_app(s, mut v) }
+    assert app.contains("Download Queue")
+
+    // Settings tab + toggle weak-pc (expire toast to verify idle status pills)
+    s.toast = .None
+    let _ = update_state(mut s, AppMsg.SwitchTab { tab: .Settings })
+    let _ = update_state(mut s, .ToggleWeakPc)
+    let _ = update_state(mut s, .CycleMerge)
+    app.draw { mut v => draw_app(s, mut v) }
+    assert s.settings.weak_pc
+    assert s.settings.merge_format is .Mp4
+    assert app.contains("WEAK-PC ON")
+    assert app.contains("Download & Mux")
+}

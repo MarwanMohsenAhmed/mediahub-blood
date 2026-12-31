@@ -1,0 +1,24 @@
+/// MediaHub interactive Terminal UI in Blood (`mhb-tui`).
+/// Built on Blood's `tui` + `terminal` packages with Arabic shaping/BiDi,
+/// 5 pill tabs (Search/URL, Info, SQ, Queue, Settings), live YouTube engine,
+/// and keyboard/mouse navigation.
+Package {
+    name: "mh_tui"
+    entry: "mh_tui.main"
+    ffi: Ffi {}
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "mh_types", caps: [] }
+        Dep { name: "mh_core", caps: [] }
+        Dep { name: "mh_cache", caps: [.Clock, .Fs] }
+        Dep { name: "mh_net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mh_mux", caps: [.Fs] }
+        Dep { name: "mh_dl", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mh_plugin_youtube", caps: [.Clock, .Fs] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood, caps: [] }
+    ]
+}

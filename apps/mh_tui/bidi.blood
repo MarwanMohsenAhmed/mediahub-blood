@@ -1,0 +1,307 @@
+/// Pure-Blood Arabic glyph shaping (Unicode Presentation Forms-B + Lam-Alef ligatures)
+/// and visual BiDi run reordering for terminals without native RTL layout (Windows Terminal, conhost).
+namespace mh_tui
+
+@derive(Copy)
+priv struct ArabicForms {
+    iso: u32
+    fin: u32
+    ini: u32
+    med: u32
+}
+
+priv fn arabic_forms(cp: u32) -> Option<ArabicForms> {
+    match cp {
+        0x0621 => .Some(ArabicForms { iso: 0xFE80, fin: 0, ini: 0, med: 0 })
+        0x0622 => .Some(ArabicForms { iso: 0xFE81, fin: 0xFE82, ini: 0, med: 0 })
+        0x0623 => .Some(ArabicForms { iso: 0xFE83, fin: 0xFE84, ini: 0, med: 0 })
+        0x0624 => .Some(ArabicForms { iso: 0xFE85, fin: 0xFE86, ini: 0, med: 0 })
+        0x0625 => .Some(ArabicForms { iso: 0xFE87, fin: 0xFE88, ini: 0, med: 0 })
+        0x0626 => .Some(ArabicForms { iso: 0xFE89, fin: 0xFE8A, ini: 0xFE8B, med: 0xFE8C })
+        0x0627 => .Some(ArabicForms { iso: 0xFE8D, fin: 0xFE8E, ini: 0, med: 0 })
+        0x0628 => .Some(ArabicForms { iso: 0xFE8F, fin: 0xFE90, ini: 0xFE91, med: 0xFE92 })
+        0x0629 => .Some(ArabicForms { iso: 0xFE93, fin: 0xFE94, ini: 0, med: 0 })
+        0x062A => .Some(ArabicForms { iso: 0xFE95, fin: 0xFE96, ini: 0xFE97, med: 0xFE98 })
+        0x062B => .Some(ArabicForms { iso: 0xFE99, fin: 0xFE9A, ini: 0xFE9B, med: 0xFE9C })
+        0x062C => .Some(ArabicForms { iso: 0xFE9D, fin: 0xFE9E, ini: 0xFE9F, med: 0xFEA0 })
+        0x062D => .Some(ArabicForms { iso: 0xFEA1, fin: 0xFEA2, ini: 0xFEA3, med: 0xFEA4 })
+        0x062E => .Some(ArabicForms { iso: 0xFEA5, fin: 0xFEA6, ini: 0xFEA7, med: 0xFEA8 })
+        0x062F => .Some(ArabicForms { iso: 0xFEA9, fin: 0xFEAA, ini: 0, med: 0 })
+        0x0630 => .Some(ArabicForms { iso: 0xFEAB, fin: 0xFEAC, ini: 0, med: 0 })
+        0x0631 => .Some(ArabicForms { iso: 0xFEAD, fin: 0xFEAE, ini: 0, med: 0 })
+        0x0632 => .Some(ArabicForms { iso: 0xFEAF, fin: 0xFEB0, ini: 0, med: 0 })
+        0x0633 => .Some(ArabicForms { iso: 0xFEB1, fin: 0xFEB2, ini: 0xFEB3, med: 0xFEB4 })
+        0x0634 => .Some(ArabicForms { iso: 0xFEB5, fin: 0xFEB6, ini: 0xFEB7, med: 0xFEB8 })
+        0x0635 => .Some(ArabicForms { iso: 0xFEB9, fin: 0xFEBA, ini: 0xFEBB, med: 0xFEBC })
+        0x0636 => .Some(ArabicForms { iso: 0xFEBD, fin: 0xFEBE, ini: 0xFEBF, med: 0xFEC0 })
+        0x0637 => .Some(ArabicForms { iso: 0xFEC1, fin: 0xFEC2, ini: 0xFEC3, med: 0xFEC4 })
+        0x0638 => .Some(ArabicForms { iso: 0xFEC5, fin: 0xFEC6, ini: 0xFEC7, med: 0xFEC8 })
+        0x0639 => .Some(ArabicForms { iso: 0xFEC9, fin: 0xFECA, ini: 0xFECB, med: 0xFECC })
+        0x063A => .Some(ArabicForms { iso: 0xFECD, fin: 0xFECE, ini: 0xFECF, med: 0xFED0 })
+        0x0641 => .Some(ArabicForms { iso: 0xFED1, fin: 0xFED2, ini: 0xFED3, med: 0xFED4 })
+        0x0642 => .Some(ArabicForms { iso: 0xFED5, fin: 0xFED6, ini: 0xFED7, med: 0xFED8 })
+        0x0643 => .Some(ArabicForms { iso: 0xFED9, fin: 0xFEDA, ini: 0xFEDB, med: 0xFEDC })
+        0x0644 => .Some(ArabicForms { iso: 0xFEDD, fin: 0xFEDE, ini: 0xFEDF, med: 0xFEE0 })
+        0x0645 => .Some(ArabicForms { iso: 0xFEE1, fin: 0xFEE2, ini: 0xFEE3, med: 0xFEE4 })
+        0x0646 => .Some(ArabicForms { iso: 0xFEE5, fin: 0xFEE6, ini: 0xFEE7, med: 0xFEE8 })
+        0x0647 => .Some(ArabicForms { iso: 0xFEE9, fin: 0xFEEA, ini: 0xFEEB, med: 0xFEEC })
+        0x0648 => .Some(ArabicForms { iso: 0xFEED, fin: 0xFEEE, ini: 0, med: 0 })
+        0x0649 => .Some(ArabicForms { iso: 0xFEEF, fin: 0xFEF0, ini: 0, med: 0 })
+        0x064A => .Some(ArabicForms { iso: 0xFEF1, fin: 0xFEF2, ini: 0xFEF3, med: 0xFEF4 })
+        // Tatweel joins on both sides
+        0x0640 => .Some(ArabicForms { iso: 0x0640, fin: 0x0640, ini: 0x0640, med: 0x0640 })
+        // Common Persian/Urdu letters
+        0x067E => .Some(ArabicForms { iso: 0xFB56, fin: 0xFB57, ini: 0xFB58, med: 0xFB59 })
+        0x0686 => .Some(ArabicForms { iso: 0xFB7A, fin: 0xFB7B, ini: 0xFB7C, med: 0xFB7D })
+        0x0698 => .Some(ArabicForms { iso: 0xFB8A, fin: 0xFB8B, ini: 0, med: 0 })
+        0x06A9 => .Some(ArabicForms { iso: 0xFB8E, fin: 0xFB8F, ini: 0xFB90, med: 0xFB91 })
+        0x06AF => .Some(ArabicForms { iso: 0xFB92, fin: 0xFB93, ini: 0xFB94, med: 0xFB95 })
+        0x06CC => .Some(ArabicForms { iso: 0xFBFC, fin: 0xFBFD, ini: 0xFBFE, med: 0xFBFF })
+        _ => .None
+    }
+}
+
+priv fn lam_alef_ligature(alef_cp: u32, connect_prev: bool) -> Option<u32> {
+    let base: u32 = match alef_cp {
+        0x0622 => 0xFEF5
+        0x0623 => 0xFEF7
+        0x0625 => 0xFEF9
+        0x0627 => 0xFEFB
+        _ => return .None
+    }
+    .Some(if connect_prev { base + 1 } else { base })
+}
+
+priv fn is_harakat(cp: u32) -> bool {
+    (cp >= 0x064B && cp <= 0x065F) || cp == 0x0670 || (cp >= 0x06D6 && cp <= 0x06ED)
+}
+
+priv fn is_arabic_scalar(cp: u32) -> bool {
+    (cp >= 0x0600 && cp <= 0x06FF)
+        || (cp >= 0x0750 && cp <= 0x077F)
+        || (cp >= 0x08A0 && cp <= 0x08FF)
+        || (cp >= 0xFB50 && cp <= 0xFDFF)
+        || (cp >= 0xFE70 && cp <= 0xFEFF)
+}
+
+/// Returns true if `text` contains any Arabic Unicode scalar.
+pub fn contains_arabic(text: str) -> bool {
+    for ch in text.chars() {
+        let cp: u32 = ch
+        if is_arabic_scalar(cp) { return true }
+    }
+    false
+}
+
+priv fn can_connect_next(cp: u32) -> bool {
+    if arabic_forms(cp) is .Some(f) {
+        f.ini != 0 && f.med != 0
+    } else {
+        false
+    }
+}
+
+priv fn can_connect_prev(cp: u32) -> bool {
+    if arabic_forms(cp) is .Some(f) {
+        f.fin != 0
+    } else {
+        false
+    }
+}
+
+priv fn prev_non_harakat(cps: [u32], idx: u64) -> Option<u32> {
+    let k = idx
+    while k > 0 {
+        k -= 1
+        if !is_harakat(cps[k]) { return .Some(cps[k]) }
+    }
+    .None
+}
+
+priv fn next_non_harakat(cps: [u32], idx: u64) -> Option<u32> {
+    let k = idx + 1
+    while k < cps.len() {
+        if !is_harakat(cps[k]) { return .Some(cps[k]) }
+        k += 1
+    }
+    .None
+}
+
+priv fn mirror_rtl_bracket(cp: u32) -> u32 {
+    match cp {
+        '(' => ')'
+        ')' => '('
+        '[' => ']'
+        ']' => '['
+        '{' => '}'
+        '}' => '{'
+        '<' => '>'
+        '>' => '<'
+        _ => cp
+    }
+}
+
+priv fn is_ltr_strong(cp: u32) -> bool {
+    (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')
+        || (cp >= '0' && cp <= '9')
+        || (cp >= 0x00C0 && cp <= 0x024F)
+}
+
+priv fn push_scalar(mut out: str, cp: u32) {
+    out.push(std.text.from_scalar(cp))
+}
+
+/// Reshapes connected Arabic glyphs (including Lam-Alef ligatures) without reordering yet.
+pub fn arabic_reshape(text: str) -> Vec<u32> {
+    let cps: Vec<u32> = []
+    for ch in text.chars() {
+        let cp: u32 = ch
+        cps.push(cp)
+    }
+    let out: Vec<u32> = Vec.with_capacity(cps.len())
+    let n = cps.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let cp = cps[i]
+        if is_harakat(cp) {
+            // Skip combining marks on terminal cells so glyph columns stay aligned.
+            continue(i + 1)
+        }
+        let prev_opt = prev_non_harakat(cps, i)
+        let connect_prev = if prev_opt is .Some(p) { can_connect_next(p) } else { false }
+        // Handle Lam-Alef ligature
+        if cp == 0x0644 {
+            if next_non_harakat(cps, i) is .Some(nx) {
+                if lam_alef_ligature(nx, connect_prev) is .Some(lig) {
+                    out.push(lig)
+                    let j = i + 1
+                    while j < n && is_harakat(cps[j]) { j += 1 }
+                    continue(j + 1)
+                }
+            }
+        }
+        if arabic_forms(cp) is .Some(f) {
+            let next_opt = next_non_harakat(cps, i)
+            let connect_next = if next_opt is .Some(nx) { can_connect_prev(nx) } else { false }
+            let use_prev = connect_prev && f.fin != 0
+            let use_next = connect_next && f.ini != 0 && f.med != 0
+            let glyph: u32 = if use_prev && use_next { f.med }
+                else if use_prev { f.fin }
+                else if use_next { f.ini }
+                else { f.iso }
+            out.push(glyph)
+        } else {
+            out.push(cp)
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+priv fn reorder_bidi_line(line: str) -> str {
+    if !contains_arabic(line) { return line.clone() }
+    let cps = arabic_reshape(line)
+    let n = cps.len()
+    if n == 0 { return "" }
+
+    // Detect base paragraph direction from first strong scalar.
+    let base_rtl = false
+    for cp in cps {
+        if is_arabic_scalar(cp) { base_rtl = true; break }
+        if is_ltr_strong(cp) { base_rtl = false; break }
+    }
+
+    if !base_rtl {
+        // LTR paragraph: keep overall left-to-right order, reverse contiguous RTL runs.
+        let out = ""
+        loop (i: u64 = 0) {
+            if i >= n { break }
+            if is_arabic_scalar(cps[i]) {
+                let end = i + 1
+                while end < n {
+                    let c = cps[end]
+                    if is_arabic_scalar(c) || c == ' ' {
+                        // Only absorb space if another Arabic scalar follows before LTR.
+                        if c == ' ' {
+                            let peek = end + 1
+                            while peek < n && cps[peek] == ' ' { peek += 1 }
+                            if peek < n && is_arabic_scalar(cps[peek]) {
+                                end = peek + 1
+                                continue
+                            } else {
+                                break
+                            }
+                        }
+                        end += 1
+                    } else {
+                        break
+                    }
+                }
+                let k = end
+                while k > i {
+                    k -= 1
+                    push_scalar(mut out, mirror_rtl_bracket(cps[k]))
+                }
+                continue(end)
+            }
+            push_scalar(mut out, cps[i])
+            continue(i + 1)
+        }
+        return out
+    }
+
+    // RTL paragraph: reverse the entire line, then re-reverse contiguous LTR runs (Latin/digits).
+    let rev: Vec<u32> = Vec.with_capacity(n)
+    let k = n
+    while k > 0 {
+        k -= 1
+        rev.push(mirror_rtl_bracket(cps[k]))
+    }
+    let out = ""
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if is_ltr_strong(rev[i]) {
+            let end = i + 1
+            while end < n {
+                let c = rev[end]
+                if is_ltr_strong(c) || c == '.' || c == '_' || c == '-' || c == ':' || c == '/' {
+                    if !is_ltr_strong(c) {
+                        if end + 1 < n && is_ltr_strong(rev[end + 1]) {
+                            end += 1
+                            continue
+                        } else {
+                            break
+                        }
+                    }
+                    end += 1
+                } else {
+                    break
+                }
+            }
+            let j = end
+            while j > i {
+                j -= 1
+                push_scalar(mut out, rev[j])
+            }
+            continue(end)
+        }
+        push_scalar(mut out, rev[i])
+        continue(i + 1)
+    }
+    out
+}
+
+/// Reshapes connected Arabic glyphs and applies visual BiDi reordering when `enabled` is true.
+/// Non-Arabic strings pass through unchanged with zero reshaping work.
+pub fn shape_display(text: str, enabled: bool) -> str {
+    if !enabled || !contains_arabic(text) {
+        return text.clone()
+    }
+    let lines = text.split("\n")
+    let out = ""
+    for i in 0..lines.len() {
+        if i > 0 { out.push("\n") }
+        out.push(reorder_bidi_line(lines[i]))
+    }
+    out
+}

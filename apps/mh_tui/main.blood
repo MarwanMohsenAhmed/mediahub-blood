@@ -1,0 +1,614 @@
+/// Entry point, CLI parser, live YouTube background worker, and keyboard/paste event handler
+/// for `mhb-tui` (MediaHub Blood interactive Terminal UI).
+namespace mh_tui
+
+layer LiveHost(net_cfg: mh_net.NetConfig, cache_dir: str): mh_types.HostServices
+    needs { http.Client, std.sys.Fs, std.sys.Clock }
+{
+    fn http(req: mh_types.HttpRequest) -> mh_types.HttpResponse fails { mh_types.PluginError } {
+        mh_net.execute_http(net_cfg, req)?
+    }
+    fn cache_get(key: str) -> Option<Vec<u8>> fails { mh_types.PluginError } {
+        let c = mh_cache.DiskCache.new(cache_dir)?
+        c.get(key)?
+    }
+    fn cache_set(key: str, value: [u8], ttl_secs: u64) fails { mh_types.PluginError } {
+        let c = mh_cache.DiskCache.new(cache_dir)?
+        c.set(key, value, ttl_secs)?
+    }
+}
+
+priv fn default_cache_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        let t = xdg.trim()
+        if !t.is_empty() { return std.path.join(t, "mediahub-blood") }
+    }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(local) {
+        let t = local.trim()
+        if !t.is_empty() { return std.path.join(std.path.join(t, "mediahub-blood"), "cache") }
+    }
+    ".mediahub-blood-cache"
+}
+
+priv fn env_proxy_override() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("HTTPS_PROXY") is .Some(p) { .Some(p) }
+    else if std.sys.Env.var("HTTP_PROXY") is .Some(p) { .Some(p) }
+    else if std.sys.Env.var("https_proxy") is .Some(p) { .Some(p) }
+    else if std.sys.Env.var("http_proxy") is .Some(p) { .Some(p) }
+    else { .None }
+}
+
+priv fn take_arg(raw: [str], i: u64, flag: str) -> (str, u64) fails { mh_types.PluginError } {
+    if i + 1 >= raw.len() {
+        fail mh_types.PluginError.InvalidUrl { message: "flag '$flag' requires a value" }
+    }
+    (raw[i + 1].clone(), i + 1)
+}
+
+pub fn parse_tui_args(raw: [str]) -> AppState fails { mh_types.PluginError } {
+    let s = AppState {}
+    let i: u64 = 0
+    while i < raw.len() {
+        let tok = raw[i]
+        match tok {
+            "-h" | "--help" => { s.show_help = true; i += 1 }
+            "-V" | "--version" => { s.show_version = true; i += 1 }
+            "--ascii" => { s.settings.ascii = true; i += 1 }
+            "--no-intro" => { s.no_intro = true; s.intro_ticks_left = 0; i += 1 }
+            "--no-bidi" => { s.settings.bidi_enabled = false; i += 1 }
+            "--weak-pc" => { s.settings.weak_pc = true; i += 1 }
+            "-o" | "--output" => { let (v, ni) = take_arg(raw, i, tok)?; s.settings.output_dir = v; i = ni + 1 }
+            "--cookies" => { let (v, ni) = take_arg(raw, i, tok)?; s.settings.cookies_path = .Some(v); i = ni + 1 }
+            "--proxy" => { let (v, ni) = take_arg(raw, i, tok)?; s.settings.proxy = .Some(v); i = ni + 1 }
+            "--hl" => { let (v, ni) = take_arg(raw, i, tok)?; s.settings.hl = v; i = ni + 1 }
+            "--gl" => { let (v, ni) = take_arg(raw, i, tok)?; s.settings.gl = .Some(v); i = ni + 1 }
+            "--po-token" => { let (v, ni) = take_arg(raw, i, tok)?; s.settings.po_token = .Some(v); i = ni + 1 }
+            "--po-token-url" => { let (v, ni) = take_arg(raw, i, tok)?; s.settings.po_token_url = .Some(v); i = ni + 1 }
+            "-j" | "--concurrency" => {
+                let (v, ni) = take_arg(raw, i, tok)?
+                let n = std.num.parse_u64(v) catch { _ => fail mh_types.PluginError.InvalidUrl { message: "invalid --concurrency '$v'" } }
+                s.settings.concurrency = if n == 0 { 1 } else if n > 16 { 16 } else { n }
+                i = ni + 1
+            }
+            _ => {
+                if tok.starts_with("-") {
+                    fail mh_types.PluginError.InvalidUrl { message: "unknown flag '$tok'" }
+                }
+                s.search_input = tok.clone()
+                i += 1
+            }
+        }
+    }
+    s
+}
+
+priv fn make_net_config(st: TuiSettings) -> mh_net.NetConfig needs { std.sys.Fs } {
+    let jar = if st.cookies_path.clone() is .Some(cp) {
+        mh_net.CookieJar.from_netscape_file(cp) catch { _ => mh_net.CookieJar.empty() }
+    } else {
+        mh_net.CookieJar.empty()
+    }
+    mh_net.NetConfig {
+        timeout_secs: 30
+        read_timeout_secs: 30
+        max_retries: 2
+        cookies: jar
+        proxy: st.proxy.clone()
+        block_private_ips: true
+    }
+}
+
+priv fn send_msg(rx_ch: std.sync.Channel<AppMsg>, waker: terminal.Waker, move msg: AppMsg) needs { terminal.TermWakeSys } {
+    let _ = std.sync.Channel.try_send(rx_ch, move msg)
+    let _ = waker.wake()
+}
+
+priv fn dl_one(
+    net_cfg: mh_net.NetConfig
+    f: mh_types.MediaFormat
+    dest_path: str
+    dl_opts: mh_dl.DownloadOptions
+) -> u64 needs { http.Client, std.sys.Fs, std.sys.Clock } fails { mh_types.PluginError } {
+    if f.is_hls {
+        mh_dl.download_hls_format(net_cfg, f, dest_path, dl_opts)?
+    } else {
+        mh_dl.download_direct_format(net_cfg, f, dest_path, dl_opts)?
+    }
+}
+
+priv fn run_worker_download(
+    job_id: u64
+    raw_url: str
+    format_spec: str
+    st: TuiSettings
+    cache_dir: str
+    matrix: mh_plugin_youtube.ClientMatrix
+    rx_ch: std.sync.Channel<AppMsg>
+    waker: terminal.Waker
+) needs { mh_types.HostServices, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, terminal.TermWakeSys } {
+    let _ = cache_dir
+    send_msg(rx_ch, waker, AppMsg.WorkerJobProgress { job_id, detail: "extracting stream URLs..." })
+    let net_cfg = make_net_config(st.clone())
+    let po_cfg = mh_plugin_youtube.PoTokenConfig {
+        static_token: st.po_token.clone()
+        bgutil_url: st.po_token_url.clone()
+    }
+    let locale = mh_plugin_youtube.LocaleConfig.new(.Some(st.hl.clone()), st.gl.clone())
+    let dl_try = try {
+            let norm = mh_core.normalize_input_url(raw_url)?
+            let extracted = mh_plugin_youtube.extract_video(norm, po_cfg, locale, matrix)?
+            let vpref: mh_core.VideoCodecPref = if st.weak_pc { .AvoidAv1 } else { .Auto }
+            let merge_pref: mh_dl.MergeFormat = match st.merge_format {
+                .Auto => .Auto
+                .Mp4 => .Mp4
+                .Webm => .Webm
+                .Mkv => .Mkv
+            }
+            let audio_choice: mh_dl.AudioCodecChoice = match st.audio_codec {
+                .Copy => .Copy
+                .Mp3 => .Mp3
+                .M4a => .Aac
+                .Opus => .Opus
+                .Flac => .Flac
+            }
+            let sel_res = try mh_core.select_with_expression(format_spec, extracted.item.formats, [], extracted.item.duration_secs)
+            let selected: mh_core.SelectedStream = match sel_res {
+                .Ok(.Single(f)) => if f.is_progressive() { .Progressive(f) } else if f.has_audio && !f.has_video { .AudioOnly(f) } else { .Progressive(f) }
+                .Ok(.Merge { video, audio }) => .VideoAndAudio { video, audio }
+                .Ok(.Multiple(list)) => {
+                    if list.is_empty() {
+                        fail mh_types.PluginError.Unavailable { reason: "no matching formats" }
+                    }
+                    let f = list[0].clone()
+                    if f.has_audio && !f.has_video { .AudioOnly(f) } else { .Progressive(f) }
+                }
+                .Err(_) => {
+                    let preset = mh_core.FormatPreset.parse(format_spec) catch { _ => .Best }
+                    mh_core.select_formats_with_prefs(extracted.item.formats, preset, .None, .Auto, vpref)?
+                }
+            }
+            let is_audio_only = selected is .AudioOnly(_)
+            let out_ext = match selected {
+                .Progressive(f) => if !(audio_choice is .Copy) && is_audio_only { mh_dl.audio_output_extension(f.container, audio_choice) } else { f.container.clone() }
+                .AudioOnly(f) => mh_dl.audio_output_extension(f.container, audio_choice)
+                .VideoAndAudio { video, audio } => mh_dl.choose_mux_extension(video.container, audio.container, merge_pref)
+            }
+            std.sys.Fs.make_dir_all(st.output_dir) catch {
+                std.sys.IoError { kind, path } => fail mh_types.classify_io_error("$path: $kind", .None)
+            }
+            let stem = mh_dl.sanitize_filename("${extracted.item.title} [${extracted.item.id}]")
+            let stem_path = std.path.join(st.output_dir, stem)
+            let final_path = "$stem_path.$out_ext"
+            let chunk_sz: u64 = if st.weak_pc { 512 * 1024 } else { 1024 * 1024 }
+            let dl_opts = mh_dl.DownloadOptions {
+                concurrency: st.concurrency
+                chunk_size_bytes: chunk_sz
+                ffmpeg_bin: "ffmpeg"
+                resume: true
+                subtitle_sleep_ms: mh_dl.DEFAULT_SUBTITLE_SLEEP_MS
+            }
+            let embed_subs: Vec<mh_dl.EmbedSubtitle> = []
+            if st.write_subs || st.write_auto_subs || st.embed_subs {
+                let sfmt = if st.embed_subs && (st.sub_format is .Vtt) { "srt" } else { st.sub_format.label() }
+                let sres = mh_dl.download_subtitles(
+                    net_cfg.clone(),
+                    extracted.item.subtitles,
+                    stem_path,
+                    st.sub_langs,
+                    sfmt,
+                    st.write_subs || st.embed_subs,
+                    st.write_auto_subs,
+                    mh_dl.DEFAULT_SUBTITLE_SLEEP_MS,
+                )
+                for sp in sres.saved {
+                    if st.embed_subs {
+                        embed_subs.push(mh_dl.EmbedSubtitle { path: sp.clone(), lang: st.sub_langs.clone(), title: .None })
+                    }
+                }
+            }
+            let extras = mh_dl.MuxExtras {
+                chapters: if st.embed_chapters { extracted.item.chapters.clone() } else { [] }
+                subtitles: embed_subs
+                merge_format: merge_pref
+                audio_codec: audio_choice
+                section: .None
+            }
+            send_msg(rx_ch, waker, AppMsg.WorkerJobProgress { job_id, detail: "downloading streams..." })
+            let total_bytes: u64 = match selected {
+                .Progressive(f) | .AudioOnly(f) => {
+                    if extras.is_empty() && (is_audio_only || (merge_pref is .Auto)) {
+                        dl_one(net_cfg.clone(), f, final_path, dl_opts)?
+                    } else {
+                        let raw_tmp = "$stem_path.raw.${f.container}"
+                        let _ = dl_one(net_cfg.clone(), f, raw_tmp, dl_opts)?
+                        mh_dl.remux_single_with_extras(raw_tmp, final_path, out_ext, is_audio_only, extras, "ffmpeg")?
+                        std.sys.Fs.remove(raw_tmp) ?? ()
+                        (std.sys.Fs.stat(final_path) catch { _ => fail mh_types.PluginError.Io { message: "output missing" } }).len
+                    }
+                }
+                .VideoAndAudio { video, audio } => {
+                    let vp = "$stem_path.video.${video.container}"
+                    let ap = "$stem_path.audio.${audio.container}"
+                    let _ = dl_one(net_cfg.clone(), video, vp, dl_opts)?
+                    send_msg(rx_ch, waker, AppMsg.WorkerJobProgress { job_id, detail: "downloading audio + muxing..." })
+                    let _ = dl_one(net_cfg.clone(), audio, ap, dl_opts)?
+                    mh_dl.mux_video_audio(vp, video.container, ap, audio.container, final_path, out_ext, extras, "ffmpeg")?
+                    std.sys.Fs.remove(vp) ?? ()
+                    std.sys.Fs.remove(ap) ?? ()
+                    (std.sys.Fs.stat(final_path) catch { _ => fail mh_types.PluginError.Io { message: "output missing" } }).len
+                }
+            }
+            if st.write_info_json {
+                mh_dl.atomic_write_bytes("$stem_path.info.json", std.bytes.of_str(std.json.encode(extracted)))?
+            }
+            if st.write_description {
+                if extracted.item.description is .Some(desc) {
+                    mh_dl.atomic_write_bytes("$stem_path.description", std.bytes.of_str(desc))?
+                }
+            }
+            if st.write_thumbnail {
+                if !extracted.item.thumbnails.is_empty() {
+                    let th_url = extracted.item.thumbnails[extracted.item.thumbnails.len() - 1].url.clone()
+                    let _ = try mh_dl.download_sidecar(net_cfg.clone(), th_url, "$stem_path.thumb.jpg", false)
+                }
+            }
+            (final_path, total_bytes)
+        }
+        match dl_try {
+            .Ok((path, bytes)) => send_msg(rx_ch, waker, AppMsg.WorkerJobDone { job_id, path, bytes })
+            .Err(err) => send_msg(rx_ch, waker, AppMsg.WorkerJobFailed { job_id, message: err.summary() })
+        }
+}
+
+priv fn worker_loop(
+    cmd_ch: std.sync.Channel<WorkerCmd>
+    rx_ch: std.sync.Channel<AppMsg>
+    waker: terminal.Waker
+    cache_dir: str
+    matrix: mh_plugin_youtube.ClientMatrix
+    init_settings: TuiSettings
+) needs { mh_types.HostServices, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, terminal.TermWakeSys } {
+    loop {
+        let cmd = std.sync.Channel.recv(cmd_ch) catch { _ => break }
+        match cmd {
+            .Shutdown => break
+            .Search { query, sort, upload_date, duration, kind, continuation, append, hl, gl } => {
+                let locale = mh_plugin_youtube.LocaleConfig.new(.Some(hl), gl)
+                let opts = mh_types.SearchQueryOptions {
+                    sort
+                    upload_date
+                    duration
+                    kind
+                    limit: .Some(15)
+                    continuation
+                }
+                let res = try mh_plugin_youtube.search_youtube(query.clone(), opts, locale)
+                match res {
+                    .Ok(page) => send_msg(rx_ch, waker, AppMsg.WorkerFeedOk { mode: .Search, query_or_url: query, page, append })
+                    .Err(e) => send_msg(rx_ch, waker, AppMsg.WorkerError { context: "Search", message: e.summary() })
+                }
+            }
+            .Browse { url, continuation, append, hl, gl } => {
+                let locale = mh_plugin_youtube.LocaleConfig.new(.Some(hl), gl)
+                let res = try mh_plugin_youtube.browse_youtube(url.clone(), continuation, locale)
+                match res {
+                    .Ok(page) => send_msg(rx_ch, waker, AppMsg.WorkerFeedOk { mode: .Browse, query_or_url: url, page, append })
+                    .Err(e) => send_msg(rx_ch, waker, AppMsg.WorkerError { context: "Browse", message: e.summary() })
+                }
+            }
+            .Inspect { url, hl, gl } => {
+                let po_cfg = mh_plugin_youtube.PoTokenConfig {
+                    static_token: init_settings.po_token.clone()
+                    bgutil_url: init_settings.po_token_url.clone()
+                }
+                let locale = mh_plugin_youtube.LocaleConfig.new(.Some(hl), gl)
+                let res = try mh_plugin_youtube.extract_video(url, po_cfg, locale, matrix.clone())
+                match res {
+                    .Ok(extracted) => send_msg(rx_ch, waker, AppMsg.WorkerInfoOk { result: extracted })
+                    .Err(e) => send_msg(rx_ch, waker, AppMsg.WorkerError { context: "Inspect", message: e.summary() })
+                }
+            }
+            .Download { job_id, url, title, format_spec, settings } => {
+                let _ = title
+                run_worker_download(job_id, url, format_spec, settings, cache_dir.clone(), matrix.clone(), rx_ch, waker)
+            }
+        }
+    }
+}
+
+priv fn drain_cmds(mut s: AppState, cmd_ch: std.sync.Channel<WorkerCmd>) {
+    if s.pending_cmds.is_empty() { return }
+    let cmds = s.pending_cmds.clone()
+    s.pending_cmds.clear()
+    for c in cmds {
+        let _ = std.sync.Channel.try_send(cmd_ch, c.clone())
+    }
+}
+
+priv fn push_text_to_target(mut s: AppState, text: str) {
+    match s.edit_target {
+        .SearchInput => s.search_input.push(text)
+        .OutputDir => s.settings.output_dir.push(text)
+    }
+}
+
+priv fn handle_event(mut s: AppState, ev: terminal.Event, rx_bytes: [u8], cmd_ch: std.sync.Channel<WorkerCmd>) -> tui.Action {
+    // Advance animation tick and expire intro/toast cleanly on any tick or event
+    s.tick += 1
+    if s.intro_ticks_left > 0 {
+        if ev is .Key { kind, .. } && kind == terminal.KEY_PRESS {
+            s.intro_ticks_left = 0
+            return .Redraw
+        }
+        return .None
+    }
+    if s.toast.clone() is .Some((_, exp)) {
+        if s.tick >= exp { s.toast = .None }
+    }
+
+    match ev {
+        .Paste { span } => {
+            if s.input_mode is .Editing {
+                let start = span.off.to_u64()
+                let end = start + span.len.to_u64()
+                if end <= rx_bytes.len() {
+                    let pasted = std.text.from_utf8_lossy(rx_bytes[start..end]).replace("\r", "").replace("\n", " ")
+                    push_text_to_target(mut s, pasted)
+                    return .Redraw
+                }
+            }
+            .None
+        }
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+            let ctrl = (mods & terminal.MOD_CTRL) != 0
+            if ctrl && (code == 'c' || code == 'C') { return .Quit }
+
+            // Modal captures Escape/Enter
+            if s.modal.is_some() {
+                if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER || code == 'q' {
+                    s.modal = .None
+                    return .Redraw
+                }
+                return .None
+            }
+
+            if s.input_mode is .Editing {
+                if code == terminal.KEY_ESCAPE {
+                    s.input_mode = .Normal
+                    return .Redraw
+                }
+                if code == terminal.KEY_ENTER {
+                    if s.edit_target is .SearchInput {
+                        start_search_or_url(mut s)
+                        drain_cmds(mut s, cmd_ch)
+                    } else {
+                        s.input_mode = .Normal
+                        s.set_toast("Output dir: ${s.settings.output_dir}")
+                    }
+                    return .Redraw
+                }
+                if code == terminal.KEY_BACKSPACE {
+                    match s.edit_target {
+                        .SearchInput => s.search_input = pop_last_scalar(s.search_input)
+                        .OutputDir => s.settings.output_dir = pop_last_scalar(s.settings.output_dir)
+                    }
+                    return .Redraw
+                }
+                if ctrl && (code == 'u' || code == 'U') {
+                    match s.edit_target {
+                        .SearchInput => s.search_input = ""
+                        .OutputDir => s.settings.output_dir = ""
+                    }
+                    return .Redraw
+                }
+                if !ctrl && code >= 32 && code < 0x110000 {
+                    push_text_to_target(mut s, std.text.from_scalar(code))
+                    return .Redraw
+                }
+                return .None
+            }
+
+            // Normal mode shortcuts
+            if code == 'q' || code == 'Q' { return .Quit }
+            if code == '?' { s.modal = .Some(.Help); return .Redraw }
+            if code == '1' { s.tab = .Search; return .Redraw }
+            if code == '2' { s.tab = .Info; return .Redraw }
+            if code == '3' { s.tab = .Sq; return .Redraw }
+            if code == '4' { s.tab = .Queue; return .Redraw }
+            if code == '5' { s.tab = .Settings; return .Redraw }
+            if code == '[' { s.tab = s.tab.prev(); return .Redraw }
+            if code == ']' { s.tab = s.tab.next(); return .Redraw }
+            if code == '/' || code == 'e' {
+                s.tab = .Search
+                s.edit_target = .SearchInput
+                s.input_mode = .Editing
+                return .Redraw
+            }
+            if s.tab is .Search {
+                if code == 'j' || code == terminal.KEY_DOWN {
+                    if s.selected_card + 1 < s.results.len() { s.selected_card += 1 }
+                    return .Redraw
+                }
+                if code == 'k' || code == terminal.KEY_UP {
+                    if s.selected_card > 0 { s.selected_card -= 1 }
+                    return .Redraw
+                }
+                if code == ' ' {
+                    let act = update_state(mut s, AppMsg.ToggleCardCheck { index: s.selected_card })
+                    return act
+                }
+                if code == 'i' || code == terminal.KEY_ENTER {
+                    let act = update_state(mut s, AppMsg.InspectCard { index: s.selected_card })
+                    drain_cmds(mut s, cmd_ch)
+                    return act
+                }
+                if code == 'd' {
+                    let act = update_state(mut s, AppMsg.QuickDownloadCard { index: s.selected_card })
+                    drain_cmds(mut s, cmd_ch)
+                    return act
+                }
+                if code == 's' {
+                    return update_state(mut s, AppMsg.AddCardToSq { index: s.selected_card })
+                }
+                if code == 'n' {
+                    let act = update_state(mut s, .LoadMore)
+                    drain_cmds(mut s, cmd_ch)
+                    return act
+                }
+                if code == 'b' {
+                    return update_state(mut s, .NavBack)
+                }
+            }
+            if s.tab is .Info {
+                if code == 'j' || code == terminal.KEY_DOWN {
+                    if s.info_result.clone() is .Some(r) {
+                        if s.selected_format + 1 < r.item.formats.len() { s.selected_format += 1 }
+                    }
+                    return .Redraw
+                }
+                if code == 'k' || code == terminal.KEY_UP {
+                    if s.selected_format > 0 { s.selected_format -= 1 }
+                    return .Redraw
+                }
+                if code == 'd' {
+                    let act = update_state(mut s, .QueueInfoBest)
+                    drain_cmds(mut s, cmd_ch)
+                    return act
+                }
+                if code == 'a' {
+                    let act = update_state(mut s, .QueueInfoAudio)
+                    drain_cmds(mut s, cmd_ch)
+                    return act
+                }
+                if code == 'f' {
+                    let act = update_state(mut s, .QueueInfoSelectedFmt)
+                    drain_cmds(mut s, cmd_ch)
+                    return act
+                }
+                if code == 's' {
+                    return update_state(mut s, .AddInfoToSq)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn print_tui_help() needs { std.sys.Stdio } {
+    let txt = """
+        mhb-tui — Interactive Terminal UI for MediaHub Blood (mhb)
+
+        USAGE:
+          mhb-tui [OPTIONS] [INITIAL_QUERY_OR_URL]
+
+        OPTIONS:
+          -o, --output <DIR>        Default download directory (default: .)
+          --cookies <FILE>          Netscape cookies.txt file
+          --proxy <URL>             HTTP/HTTPS proxy URL (fails closed if unsupported)
+          --weak-pc                 Avoid AV1 and cap chunk size to 512 KiB
+          -j, --concurrency <N>     Default concurrency (1..16)
+          --ascii                   Plain ASCII borders/glyphs
+          --no-intro                Skip the animated launch splash screen
+          --no-bidi                 Disable Arabic glyph shaping & BiDi reordering
+          --hl <LANG>               YouTube interface language (default: en)
+          --gl <REGION>             YouTube region code (e.g. EG, US)
+          --po-token <TOK>          Static PO token override
+          --po-token-url <URL>      bgutil-compatible PO-token server URL
+          -V, --version             Print version
+          -h, --help                Print help
+        """
+    std.sys.Stdio.write_out("$txt\n") ?? ()
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let raw = std.os.args()
+    let state = parse_tui_args(raw) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.summary()}")
+            return 2
+        }
+    }
+    if state.show_version {
+        std.sys.Stdio.write_out("mhb-tui 0.2.0-blood\n") ?? ()
+        return 0
+    }
+    if state.show_help {
+        print_tui_help()
+        return 0
+    }
+    let cache_dir = default_cache_dir()
+    let matrix = mh_plugin_youtube.ClientMatrix.load_from_cache_or_builtin(cache_dir)
+    if state.settings.proxy.is_none() {
+        state.settings.proxy = env_proxy_override()
+    }
+    if state.settings.po_token.is_none() {
+        state.settings.po_token = std.sys.Env.var("MH_PO_TOKEN")
+    }
+    if state.settings.po_token_url.is_none() {
+        state.settings.po_token_url = std.sys.Env.var("MH_PO_TOKEN_URL")
+    }
+    if !state.search_input.trim().is_empty() {
+        start_search_or_url(mut state)
+    }
+    let init_settings = state.settings.clone()
+    let init_ascii = state.settings.ascii
+    let init_net_cfg = make_net_config(init_settings.clone())
+
+    provide { terminal.TermWakeSys, tls.awslc.Sys, tls.awslc.Live, http.Client.Host, LiveHost(init_net_cfg, cache_dir.clone()) } {
+        let config = tui.RunConfig {
+            title: "MediaHub Blood"
+            mouse: true
+            kitty: false
+            probes: false
+            tick_ms: 80
+        }
+        let rt = tui.Runtime.new<AppMsg>(100, 30, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        rt.set_theme(MhTheme.new(init_ascii).to_tui_theme())
+        let cmd_ch = std.sync.Channel.new<WorkerCmd>(64)
+        defer std.sync.Channel.release(cmd_ch)
+        let rx_ch = std.sync.Channel.new<AppMsg>(64)
+        defer std.sync.Channel.release(rx_ch)
+
+        // Dispatch any initial query/URL before entering the event loop
+        drain_cmds(mut state, cmd_ch)
+
+        let status: i32 = 0
+        provide { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+            let wake = terminal.WakeChannel.open()
+            defer terminal.WakeChannel.close(move wake)
+            let waker = wake.waker()
+            scope {
+                let worker = fork {
+                    provide { std.sys.Env.Empty } {
+                        worker_loop(cmd_ch, rx_ch, waker, cache_dir, matrix, init_settings)
+                    }
+                }
+                status = tui.run(
+                    mut rt,
+                    mut state,
+                    config,
+                    wake,
+                    rx_ch,
+                    { s, mut v => draw_app(s, mut v) },
+                    { mut s, move msg =>
+                        let act = update_state(mut s, move msg)
+                        drain_cmds(mut s, cmd_ch)
+                        act
+                    },
+                    { mut s, ev, rx_bytes => handle_event(mut s, ev, rx_bytes, cmd_ch) },
+                )
+                let _ = std.sync.Channel.try_send(cmd_ch, .Shutdown)
+                std.sync.Channel.close(cmd_ch)
+                let _ = worker.join()
+            }
+        }
+        if status == 0 {
+            0
+        } else {
+            std.sys.Stdio.eprintln("error: mhb-tui requires an interactive terminal (status=$status)")
+            1
+        }
+    }
+}

@@ -1,0 +1,1158 @@
+/// Pure application state machine, messages, formatting helpers, and CLI options for `mhb-tui`.
+namespace mh_tui
+
+@derive(std.Eq, Copy)
+pub enum Tab {
+    Search
+    Info
+    Sq
+    Queue
+    Settings
+}
+
+pub fn Tab.label(t: Tab) -> str {
+    match t {
+        .Search => "1 Search/URL"
+        .Info => "2 Info"
+        .Sq => "3 SQ"
+        .Queue => "4 Queue"
+        .Settings => "5 Settings"
+    }
+}
+
+pub fn Tab.index(t: Tab) -> u64 {
+    match t {
+        .Search => 0
+        .Info => 1
+        .Sq => 2
+        .Queue => 3
+        .Settings => 4
+    }
+}
+
+pub fn Tab.next(t: Tab) -> Tab {
+    match t {
+        .Search => .Info
+        .Info => .Sq
+        .Sq => .Queue
+        .Queue => .Settings
+        .Settings => .Search
+    }
+}
+
+pub fn Tab.prev(t: Tab) -> Tab {
+    match t {
+        .Search => .Settings
+        .Info => .Search
+        .Sq => .Info
+        .Queue => .Sq
+        .Settings => .Queue
+    }
+}
+
+@derive(std.Eq, Copy)
+pub enum InputMode {
+    Normal
+    Editing
+}
+
+@derive(std.Eq, Copy)
+pub enum EditTarget {
+    SearchInput
+    OutputDir
+}
+
+@derive(std.Eq, Copy)
+pub enum FeedMode {
+    Search
+    Browse
+}
+
+@derive(std.Eq, Copy)
+pub enum SortFilter {
+    Relevance
+    Views
+    Newest
+    Duration
+}
+
+pub fn SortFilter.cycle(s: SortFilter) -> SortFilter {
+    match s {
+        .Relevance => .Views
+        .Views => .Newest
+        .Newest => .Duration
+        .Duration => .Relevance
+    }
+}
+
+pub fn SortFilter.label(s: SortFilter) -> str {
+    match s {
+        .Relevance => "relevance"
+        .Views => "views"
+        .Newest => "newest"
+        .Duration => "duration"
+    }
+}
+
+@derive(std.Eq, Copy)
+pub enum UploadDateFilter {
+    Any
+    Hour
+    Today
+    Week
+    Month
+    Year
+}
+
+pub fn UploadDateFilter.cycle(f: UploadDateFilter) -> UploadDateFilter {
+    match f {
+        .Any => .Hour
+        .Hour => .Today
+        .Today => .Week
+        .Week => .Month
+        .Month => .Year
+        .Year => .Any
+    }
+}
+
+pub fn UploadDateFilter.label(f: UploadDateFilter) -> str {
+    match f {
+        .Any => "any"
+        .Hour => "hour"
+        .Today => "today"
+        .Week => "week"
+        .Month => "month"
+        .Year => "year"
+    }
+}
+
+pub fn UploadDateFilter.as_option(f: UploadDateFilter) -> Option<str> {
+    match f {
+        .Any => .None
+        _ => .Some(f.label())
+    }
+}
+
+@derive(std.Eq, Copy)
+pub enum TypeFilter {
+    All
+    Video
+    Channel
+    Playlist
+}
+
+pub fn TypeFilter.cycle(f: TypeFilter) -> TypeFilter {
+    match f {
+        .All => .Video
+        .Video => .Channel
+        .Channel => .Playlist
+        .Playlist => .All
+    }
+}
+
+pub fn TypeFilter.label(f: TypeFilter) -> str {
+    match f {
+        .All => "all"
+        .Video => "video"
+        .Channel => "channel"
+        .Playlist => "playlist"
+    }
+}
+
+pub fn TypeFilter.as_option(f: TypeFilter) -> Option<str> {
+    match f {
+        .All => .None
+        _ => .Some(f.label())
+    }
+}
+
+@derive(std.Eq, Copy)
+pub enum DurationFilter {
+    Any
+    Short
+    Medium
+    Long
+}
+
+pub fn DurationFilter.cycle(f: DurationFilter) -> DurationFilter {
+    match f {
+        .Any => .Short
+        .Short => .Medium
+        .Medium => .Long
+        .Long => .Any
+    }
+}
+
+pub fn DurationFilter.label(f: DurationFilter) -> str {
+    match f {
+        .Any => "any"
+        .Short => "short"
+        .Medium => "medium"
+        .Long => "long"
+    }
+}
+
+pub fn DurationFilter.as_option(f: DurationFilter) -> Option<str> {
+    match f {
+        .Any => .None
+        _ => .Some(f.label())
+    }
+}
+
+@derive(std.Eq, Copy)
+pub enum MergeChoice {
+    Auto
+    Mp4
+    Webm
+    Mkv
+}
+
+pub fn MergeChoice.cycle(c: MergeChoice) -> MergeChoice {
+    match c {
+        .Auto => .Mp4
+        .Mp4 => .Webm
+        .Webm => .Mkv
+        .Mkv => .Auto
+    }
+}
+
+pub fn MergeChoice.label(c: MergeChoice) -> str {
+    match c {
+        .Auto => "auto"
+        .Mp4 => "mp4"
+        .Webm => "webm"
+        .Mkv => "mkv"
+    }
+}
+
+@derive(std.Eq, Copy)
+pub enum AudioChoice {
+    Copy
+    Mp3
+    M4a
+    Opus
+    Flac
+}
+
+pub fn AudioChoice.cycle(c: AudioChoice) -> AudioChoice {
+    match c {
+        .Copy => .Mp3
+        .Mp3 => .M4a
+        .M4a => .Opus
+        .Opus => .Flac
+        .Flac => .Copy
+    }
+}
+
+pub fn AudioChoice.label(c: AudioChoice) -> str {
+    match c {
+        .Copy => "copy"
+        .Mp3 => "mp3"
+        .M4a => "m4a"
+        .Opus => "opus"
+        .Flac => "flac"
+    }
+}
+
+@derive(std.Eq, Copy)
+pub enum SubFmtChoice {
+    Vtt
+    Srt
+    Json3
+}
+
+pub fn SubFmtChoice.cycle(c: SubFmtChoice) -> SubFmtChoice {
+    match c {
+        .Vtt => .Srt
+        .Srt => .Json3
+        .Json3 => .Vtt
+    }
+}
+
+pub fn SubFmtChoice.label(c: SubFmtChoice) -> str {
+    match c {
+        .Vtt => "vtt"
+        .Srt => "srt"
+        .Json3 => "json3"
+    }
+}
+
+@derive(std.Eq, Copy)
+pub enum JobStatus {
+    Queued
+    Active
+    Done
+    Failed
+}
+
+pub fn JobStatus.label(s: JobStatus) -> str {
+    match s {
+        .Queued => "QUEUED"
+        .Active => "RUNNING"
+        .Done => "DONE"
+        .Failed => "FAILED"
+    }
+}
+
+pub struct QueueJob {
+    pub id: u64
+    pub url: str
+    pub title: str
+    pub format_spec: str
+    pub merge_format: str
+    pub audio_codec: str
+    pub status: JobStatus = .Queued
+    pub detail: str = ""
+    pub out_path: str = ""
+    pub bytes: u64 = 0
+}
+
+pub struct SqEntry {
+    pub url: str
+    pub title: str
+    pub channel: str
+    pub duration_text: str
+    pub format_spec: str = "best"
+}
+
+pub struct SearchSnapshot {
+    pub input: str
+    pub mode: FeedMode
+    pub page_title: Option<str>
+    pub results: Vec<mh_types.MediaCard>
+    pub selected: u64
+    pub continuation: Option<str>
+}
+
+pub struct TuiSettings {
+    pub output_dir: str = "."
+    pub cookies_path: Option<str> = .None
+    pub proxy: Option<str> = .None
+    pub weak_pc: bool = false
+    pub concurrency: u64 = 4
+    pub ascii: bool = false
+    pub bidi_enabled: bool = true
+    pub hl: str = "en"
+    pub gl: Option<str> = .None
+    pub po_token: Option<str> = .None
+    pub po_token_url: Option<str> = .None
+    pub merge_format: MergeChoice = .Auto
+    pub audio_codec: AudioChoice = .Copy
+    pub write_subs: bool = false
+    pub write_auto_subs: bool = false
+    pub sub_langs: str = "en"
+    pub sub_format: SubFmtChoice = .Vtt
+    pub embed_subs: bool = false
+    pub embed_chapters: bool = false
+    pub write_info_json: bool = false
+    pub write_thumbnail: bool = false
+    pub write_description: bool = false
+}
+
+pub enum ModalKind {
+    Help
+    Error { title: str, message: str }
+}
+
+/// Commands dispatched from UI thread to the background YouTube worker.
+pub enum WorkerCmd {
+    Search {
+        query: str
+        sort: Option<str>
+        upload_date: Option<str>
+        duration: Option<str>
+        kind: Option<str>
+        continuation: Option<str>
+        append: bool
+        hl: str
+        gl: Option<str>
+    }
+    Browse {
+        url: str
+        continuation: Option<str>
+        append: bool
+        hl: str
+        gl: Option<str>
+    }
+    Inspect {
+        url: str
+        hl: str
+        gl: Option<str>
+    }
+    Download {
+        job_id: u64
+        url: str
+        title: str
+        format_spec: str
+        settings: TuiSettings
+    }
+    Shutdown
+}
+
+/// Messages delivered into `tui.run` from buttons or the background worker.
+pub enum AppMsg {
+    Noop
+    DismissIntro
+    SwitchTab { tab: Tab }
+    StartEdit { target: EditTarget }
+    StopEdit
+    SubmitSearch
+    LoadMore
+    NavBack
+    CycleSort
+    CycleDate
+    CycleType
+    CycleDuration
+    SelectCard { index: u64 }
+    ToggleCardCheck { index: u64 }
+    InspectCard { index: u64 }
+    QuickDownloadCard { index: u64 }
+    AddCardToSq { index: u64 }
+    AddCheckedToSq
+    SelectFormat { index: u64 }
+    QueueInfoBest
+    QueueInfoAudio
+    QueueInfoSelectedFmt
+    AddInfoToSq
+    SqMoveUp { index: u64 }
+    SqMoveDown { index: u64 }
+    SqRemove { index: u64 }
+    SqClear
+    SqDownloadAll
+    QueueRetry { job_id: u64 }
+    QueueRemove { job_id: u64 }
+    QueueClearDone
+    ToggleWeakPc
+    CycleConcurrency
+    CycleMerge
+    CycleAudio
+    ToggleWriteSubs
+    ToggleWriteAutoSubs
+    CycleSubFmt
+    ToggleEmbedSubs
+    ToggleEmbedChapters
+    ToggleInfoJson
+    ToggleThumb
+    ToggleDesc
+    ToggleBidi
+    ToggleAscii
+    CycleHl
+    OpenHelp
+    CloseModal
+    // Worker results
+    WorkerFeedOk {
+        mode: FeedMode
+        query_or_url: str
+        page: mh_types.FeedPage
+        append: bool
+    }
+    WorkerInfoOk {
+        result: mh_types.ExtractResult
+    }
+    WorkerError {
+        context: str
+        message: str
+    }
+    WorkerJobProgress {
+        job_id: u64
+        detail: str
+    }
+    WorkerJobDone {
+        job_id: u64
+        path: str
+        bytes: u64
+    }
+    WorkerJobFailed {
+        job_id: u64
+        message: str
+    }
+}
+
+pub struct AppState {
+    pub tab: Tab = .Search
+    pub input_mode: InputMode = .Normal
+    pub edit_target: EditTarget = .SearchInput
+    pub intro_ticks_left: u64 = 18
+    pub tick: u64 = 0
+    pub modal: Option<ModalKind> = .None
+    pub toast: Option<(str, u64)> = .None
+    pub settings: TuiSettings = TuiSettings {}
+    // Search / Browse state
+    pub search_input: str = ""
+    pub feed_mode: FeedMode = .Search
+    pub active_target: Option<str> = .None
+    pub page_title: Option<str> = .None
+    pub sort: SortFilter = .Relevance
+    pub upload_date: UploadDateFilter = .Any
+    pub kind: TypeFilter = .All
+    pub duration: DurationFilter = .Any
+    pub results: Vec<mh_types.MediaCard> = []
+    pub selected_card: u64 = 0
+    pub checked_ids: Vec<str> = []
+    pub continuation: Option<str> = .None
+    pub search_busy: bool = false
+    pub search_scroll: u32 = 0
+    pub history: Vec<SearchSnapshot> = []
+    // Info state
+    pub info_busy: bool = false
+    pub info_result: Option<mh_types.ExtractResult> = .None
+    pub selected_format: u64 = 0
+    pub info_scroll: u32 = 0
+    // SQ (staging queue) & Download Queue
+    pub sq: Vec<SqEntry> = []
+    pub jobs: Vec<QueueJob> = []
+    pub next_job_id: u64 = 1
+    // Pending outbound worker commands (drained after update/event)
+    pub pending_cmds: Vec<WorkerCmd> = []
+    pub show_version: bool = false
+    pub show_help: bool = false
+    pub no_intro: bool = false
+}
+
+pub fn AppState.set_toast(mut s: AppState, msg: str) {
+    s.toast = .Some((msg.clone(), s.tick + 32))
+}
+
+pub fn AppState.active_job_count(s: AppState) -> u64 {
+    let n: u64 = 0
+    for j in s.jobs {
+        if j.status is .Queued | .Active { n += 1 }
+    }
+    n
+}
+
+pub fn AppState.is_card_checked(s: AppState, id: str) -> bool {
+    for cid in s.checked_ids {
+        if cid == id { return true }
+    }
+    false
+}
+
+pub fn fmt_duration(secs: u64) -> str {
+    let h = secs / 3600
+    let m = (secs % 3600) / 60
+    let s = secs % 60
+    let mm = if m < 10 { "0$m" } else { "$m" }
+    let ss = if s < 10 { "0$s" } else { "$s" }
+    if h > 0 { "$h:$mm:$ss" } else { "$m:$ss" }
+}
+
+pub fn fmt_bytes(bytes: u64) -> str {
+    if bytes == 0 { return "—" }
+    let kib = 1024.0
+    let mib = 1024.0 * 1024.0
+    let gib = 1024.0 * 1024.0 * 1024.0
+    let b = bytes.to_f64()
+    if b >= gib {
+        let whole = bytes / (1024 * 1024 * 1024)
+        let frac = ((bytes % (1024 * 1024 * 1024)) * 10) / (1024 * 1024 * 1024)
+        "${whole}.${frac} GiB"
+    } else if b >= mib {
+        let whole = bytes / (1024 * 1024)
+        let frac = ((bytes % (1024 * 1024)) * 10) / (1024 * 1024)
+        "${whole}.${frac} MiB"
+    } else if b >= kib {
+        "${bytes / 1024} KiB"
+    } else {
+        "$bytes B"
+    }
+}
+
+pub fn fmt_count(n: u64) -> str {
+    if n >= 1_000_000_000 {
+        let w = n / 1_000_000_000
+        let f = ((n % 1_000_000_000) * 10) / 1_000_000_000
+        "${w}.${f}B"
+    } else if n >= 1_000_000 {
+        let w = n / 1_000_000
+        let f = ((n % 1_000_000) * 10) / 1_000_000
+        "${w}.${f}M"
+    } else if n >= 1_000 {
+        let w = n / 1_000
+        let f = ((n % 1_000) * 10) / 1_000
+        "${w}.${f}K"
+    } else {
+        "$n"
+    }
+}
+
+pub fn is_direct_url_or_id(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() { return false }
+    if t.starts_with("http://") || t.starts_with("https://") { return true }
+    if t.starts_with("youtu.be/") || t.starts_with("youtube.com/") || t.starts_with("www.youtube.com/") || t.starts_with("m.youtube.com/") {
+        return true
+    }
+    mh_core.is_bare_youtube_video_id(t)
+}
+
+pub fn is_browse_url(raw: str) -> bool {
+    let t = std.text.ascii_lower_str(raw.trim())
+    t.contains("/playlist?") || t.contains("list=") || t.contains("/channel/") || t.contains("/@") || t.contains("/c/") || t.contains("/user/")
+}
+
+pub fn card_kind_badge(k: mh_types.MediaCardKind) -> str {
+    match k {
+        .Video => "VID"
+        .Channel => "CH"
+        .Playlist => "PL"
+        .Live => "LIVE"
+    }
+}
+
+pub fn enqueue_download(mut s: AppState, url: str, title: str, format_spec: str) {
+    let jid = s.next_job_id
+    s.next_job_id += 1
+    let merge_s = s.settings.merge_format.label()
+    let audio_s = s.settings.audio_codec.label()
+    s.jobs.push(QueueJob {
+        id: jid
+        url: url.clone()
+        title: title.clone()
+        format_spec: format_spec.clone()
+        merge_format: merge_s
+        audio_codec: audio_s
+        status: .Queued
+        detail: "waiting for worker"
+    })
+    s.pending_cmds.push(WorkerCmd.Download {
+        job_id: jid
+        url: url.clone()
+        title: title.clone()
+        format_spec: format_spec.clone()
+        settings: s.settings.clone()
+    })
+}
+
+pub fn start_search_or_url(mut s: AppState) {
+    let q = s.search_input.trim()
+    if q.is_empty() {
+        s.set_toast("Type a YouTube search query, URL, or video ID")
+        return
+    }
+    if is_direct_url_or_id(q) && !is_browse_url(q) {
+        let norm = mh_core.normalize_input_url(q) catch { _ => q.clone() }
+        s.info_busy = true
+        s.tab = .Info
+        s.input_mode = .Normal
+        s.set_toast("Extracting video info...")
+        s.pending_cmds.push(WorkerCmd.Inspect {
+            url: norm
+            hl: s.settings.hl.clone()
+            gl: s.settings.gl.clone()
+        })
+        return
+    }
+    // Push history snapshot before replacing current feed
+    if !s.results.is_empty() {
+        if s.history.len() >= 15 {
+            let _ = try s.history.remove(0)
+        }
+        s.history.push(SearchSnapshot {
+            input: s.active_target.clone() ?? s.search_input.clone()
+            mode: s.feed_mode
+            page_title: s.page_title.clone()
+            results: s.results.clone()
+            selected: s.selected_card
+            continuation: s.continuation.clone()
+        })
+    }
+    s.input_mode = .Normal
+    s.search_busy = true
+    s.search_scroll = 0
+    s.selected_card = 0
+    if is_browse_url(q) {
+        let norm = mh_core.normalize_input_url(q) catch { _ => q.clone() }
+        s.feed_mode = .Browse
+        s.active_target = .Some(norm.clone())
+        s.set_toast("Browsing URL...")
+        s.pending_cmds.push(WorkerCmd.Browse {
+            url: norm
+            continuation: .None
+            append: false
+            hl: s.settings.hl.clone()
+            gl: s.settings.gl.clone()
+        })
+    } else {
+        s.feed_mode = .Search
+        s.active_target = .Some(q.clone())
+        s.set_toast("Searching YouTube...")
+        let sort_opt: Option<str> = if s.sort is .Views { .Some("views") } else { .None }
+        s.pending_cmds.push(WorkerCmd.Search {
+            query: q.clone()
+            sort: sort_opt
+            upload_date: s.upload_date.as_option()
+            duration: s.duration.as_option()
+            kind: s.kind.as_option()
+            continuation: .None
+            append: false
+            hl: s.settings.hl.clone()
+            gl: s.settings.gl.clone()
+        })
+    }
+}
+
+priv fn card_duration_secs(c: mh_types.MediaCard) -> u64 {
+    let .Some(dt) = c.duration_text.clone() else { return 0 }
+    let parts = dt.trim().split(":")
+    let acc: u64 = 0
+    for p in parts {
+        let v = std.num.parse_u64(p.trim()) catch { _ => return 0 }
+        acc = acc * 60 + v
+    }
+    acc
+}
+
+pub fn apply_client_sort(mut s: AppState) {
+    if s.sort is .Duration {
+        let n = s.results.len()
+        for i in 0..n {
+            let best = i
+            let best_d = card_duration_secs(s.results[i])
+            for j in (i + 1)..n {
+                let d = card_duration_secs(s.results[j])
+                if d > best_d {
+                    best = j
+                    best_d = d
+                }
+            }
+            if best != i {
+                let tmp = s.results[i].clone()
+                s.results[i] = s.results[best].clone()
+                s.results[best] = tmp
+            }
+        }
+    }
+}
+
+pub fn pop_last_scalar(s: str) -> str {
+    if s.is_empty() { return "" }
+    let last_start: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= s.len() { break }
+        last_start = i
+        let dec = std.text.decode_char(s, i)
+        continue(i + dec.len)
+    }
+    let prefix: view str = s[..last_start]
+    prefix.to_owned()
+}
+
+pub fn update_state(mut s: AppState, move msg: AppMsg) -> tui.Action {
+    match msg {
+        .Noop => .None
+        .DismissIntro => {
+            s.intro_ticks_left = 0
+            .Redraw
+        }
+        .SwitchTab { tab } => {
+            s.tab = tab
+            s.input_mode = .Normal
+            .Redraw
+        }
+        .StartEdit { target } => {
+            s.edit_target = target
+            s.input_mode = .Editing
+            .Redraw
+        }
+        .StopEdit => {
+            s.input_mode = .Normal
+            .Redraw
+        }
+        .SubmitSearch => {
+            start_search_or_url(mut s)
+            .Redraw
+        }
+        .LoadMore => {
+            let .Some(cont) = s.continuation.clone() else {
+                s.set_toast("No more pages")
+                return .Redraw
+            }
+            if s.search_busy { return .None }
+            s.search_busy = true
+            s.set_toast("Loading next page...")
+            match s.feed_mode {
+                .Search => {
+                    let q = s.active_target.clone() ?? s.search_input.clone()
+                    let sort_opt: Option<str> = if s.sort is .Views { .Some("views") } else { .None }
+                    s.pending_cmds.push(WorkerCmd.Search {
+                        query: q
+                        sort: sort_opt
+                        upload_date: s.upload_date.as_option()
+                        duration: s.duration.as_option()
+                        kind: s.kind.as_option()
+                        continuation: .Some(cont)
+                        append: true
+                        hl: s.settings.hl.clone()
+                        gl: s.settings.gl.clone()
+                    })
+                }
+                .Browse => {
+                    let u = s.active_target.clone() ?? s.search_input.clone()
+                    s.pending_cmds.push(WorkerCmd.Browse {
+                        url: u
+                        continuation: .Some(cont)
+                        append: true
+                        hl: s.settings.hl.clone()
+                        gl: s.settings.gl.clone()
+                    })
+                }
+            }
+            .Redraw
+        }
+        .NavBack => {
+            if s.history.is_empty() {
+                s.set_toast("No previous view")
+                return .Redraw
+            }
+            let last_idx = s.history.len() - 1
+            let snap = s.history[last_idx].clone()
+            s.history.truncate(last_idx)
+            s.search_input = snap.input.clone()
+            s.active_target = .Some(snap.input)
+            s.feed_mode = snap.mode
+            s.page_title = snap.page_title
+            s.results = snap.results
+            s.selected_card = snap.selected
+            s.continuation = snap.continuation
+            s.set_toast("Returned to previous view")
+            .Redraw
+        }
+        .CycleSort => {
+            s.sort = s.sort.cycle()
+            apply_client_sort(mut s)
+            s.set_toast("Sort: ${s.sort.label()}")
+            .Redraw
+        }
+        .CycleDate => {
+            s.upload_date = s.upload_date.cycle()
+            s.set_toast("Upload date: ${s.upload_date.label()}")
+            .Redraw
+        }
+        .CycleType => {
+            s.kind = s.kind.cycle()
+            s.set_toast("Type: ${s.kind.label()}")
+            .Redraw
+        }
+        .CycleDuration => {
+            s.duration = s.duration.cycle()
+            s.set_toast("Duration: ${s.duration.label()}")
+            .Redraw
+        }
+        .SelectCard { index } => {
+            if index < s.results.len() { s.selected_card = index }
+            .Redraw
+        }
+        .ToggleCardCheck { index } => {
+            if index < s.results.len() {
+                let id = s.results[index].id.clone()
+                if s.is_card_checked(id) {
+                    s.checked_ids.retain { x => x != id }
+                } else {
+                    s.checked_ids.push(id)
+                }
+                s.selected_card = index
+            }
+            .Redraw
+        }
+        .InspectCard { index } => {
+            if index < s.results.len() {
+                let c = s.results[index].clone()
+                s.selected_card = index
+                if c.kind is .Channel | .Playlist {
+                    s.feed_mode = .Browse
+                    s.active_target = .Some(c.url.clone())
+                    s.search_input = c.url.clone()
+                    s.search_busy = true
+                    s.set_toast("Browsing ${c.title}...")
+                    s.pending_cmds.push(WorkerCmd.Browse {
+                        url: c.url
+                        continuation: .None
+                        append: false
+                        hl: s.settings.hl.clone()
+                        gl: s.settings.gl.clone()
+                    })
+                } else {
+                    s.info_busy = true
+                    s.tab = .Info
+                    s.set_toast("Extracting ${c.id}...")
+                    s.pending_cmds.push(WorkerCmd.Inspect {
+                        url: c.url
+                        hl: s.settings.hl.clone()
+                        gl: s.settings.gl.clone()
+                    })
+                }
+            }
+            .Redraw
+        }
+        .QuickDownloadCard { index } => {
+            if index < s.results.len() {
+                let c = s.results[index].clone()
+                if c.kind is .Video {
+                    let fspec = if s.settings.weak_pc { "bestvideo[height<=720][vcodec!^=av01]+bestaudio/best" } else { "best" }
+                    enqueue_download(mut s, c.url, c.title, fspec)
+                    s.set_toast("Queued: ${c.title}")
+                } else {
+                    s.set_toast("Open channel/playlist first to pick videos")
+                }
+            }
+            .Redraw
+        }
+        .AddCardToSq { index } => {
+            if index < s.results.len() {
+                let c = s.results[index].clone()
+                if c.kind is .Video {
+                    s.sq.push(SqEntry {
+                        url: c.url
+                        title: c.title.clone()
+                        channel: c.channel_name.clone() ?? "—"
+                        duration_text: c.duration_text.clone() ?? "—"
+                        format_spec: "best"
+                    })
+                    s.set_toast("Added to SQ: ${c.title}")
+                } else {
+                    s.set_toast("Only videos can be added to SQ")
+                }
+            }
+            .Redraw
+        }
+        .AddCheckedToSq => {
+            let added: u64 = 0
+            for c in s.results {
+                if c.kind is .Video && s.is_card_checked(c.id) {
+                    s.sq.push(SqEntry {
+                        url: c.url.clone()
+                        title: c.title.clone()
+                        channel: c.channel_name.clone() ?? "—"
+                        duration_text: c.duration_text.clone() ?? "—"
+                        format_spec: "best"
+                    })
+                    added += 1
+                }
+            }
+            s.checked_ids.clear()
+            if added > 0 { s.set_toast("Added $added item(s) to SQ") } else { s.set_toast("No checked videos (press Space)") }
+            .Redraw
+        }
+        .SelectFormat { index } => {
+            s.selected_format = index
+            .Redraw
+        }
+        .QueueInfoBest => {
+            if s.info_result.clone() is .Some(r) {
+                let fspec = if s.settings.weak_pc { "bestvideo[height<=720][vcodec!^=av01]+bestaudio/best" } else { "best" }
+                enqueue_download(mut s, r.item.url, r.item.title.clone(), fspec)
+                s.tab = .Queue
+                s.set_toast("Queued best: ${r.item.title}")
+            }
+            .Redraw
+        }
+        .QueueInfoAudio => {
+            if s.info_result.clone() is .Some(r) {
+                enqueue_download(mut s, r.item.url, r.item.title.clone(), "bestaudio")
+                s.tab = .Queue
+                s.set_toast("Queued audio: ${r.item.title}")
+            }
+            .Redraw
+        }
+        .QueueInfoSelectedFmt => {
+            if s.info_result.clone() is .Some(r) {
+                if s.selected_format < r.item.formats.len() {
+                    let f = r.item.formats[s.selected_format].clone()
+                    let fspec = if f.has_video && !f.has_audio { "${f.format_id}+bestaudio/best" } else { f.format_id.clone() }
+                    enqueue_download(mut s, r.item.url, r.item.title, fspec)
+                    s.tab = .Queue
+                    s.set_toast("Queued format ${f.format_id}")
+                }
+            }
+            .Redraw
+        }
+        .AddInfoToSq => {
+            if s.info_result.clone() is .Some(r) {
+                let dur = if r.item.duration_secs is .Some(d) { fmt_duration(d) } else { "—" }
+                s.sq.push(SqEntry {
+                    url: r.item.url
+                    title: r.item.title.clone()
+                    channel: r.item.channel_name ?? "—"
+                    duration_text: dur
+                    format_spec: "best"
+                })
+                s.set_toast("Added to SQ: ${r.item.title}")
+            }
+            .Redraw
+        }
+        .SqMoveUp { index } => {
+            if index > 0 && index < s.sq.len() {
+                let tmp = s.sq[index - 1].clone()
+                s.sq[index - 1] = s.sq[index].clone()
+                s.sq[index] = tmp
+            }
+            .Redraw
+        }
+        .SqMoveDown { index } => {
+            if index + 1 < s.sq.len() {
+                let tmp = s.sq[index + 1].clone()
+                s.sq[index + 1] = s.sq[index].clone()
+                s.sq[index] = tmp
+            }
+            .Redraw
+        }
+        .SqRemove { index } => {
+            if index < s.sq.len() {
+                let _ = try s.sq.remove(index)
+                s.set_toast("Removed from SQ")
+            }
+            .Redraw
+        }
+        .SqClear => {
+            s.sq.clear()
+            s.set_toast("Cleared SQ")
+            .Redraw
+        }
+        .SqDownloadAll => {
+            let n = s.sq.len()
+            if n == 0 {
+                s.set_toast("SQ is empty")
+                return .Redraw
+            }
+            let items = s.sq.clone()
+            s.sq.clear()
+            for it in items {
+                enqueue_download(mut s, it.url, it.title, it.format_spec)
+            }
+            s.tab = .Queue
+            s.set_toast("Queued $n SQ download(s)")
+            .Redraw
+        }
+        .QueueRetry { job_id } => {
+            for j in mut s.jobs {
+                if j.id == job_id && j.status is .Failed {
+                    j.status = .Queued
+                    j.detail = "retrying..."
+                    s.pending_cmds.push(WorkerCmd.Download {
+                        job_id: j.id
+                        url: j.url.clone()
+                        title: j.title.clone()
+                        format_spec: j.format_spec.clone()
+                        settings: s.settings.clone()
+                    })
+                    s.set_toast("Retrying #${j.id}")
+                    break
+                }
+            }
+            .Redraw
+        }
+        .QueueRemove { job_id } => {
+            s.jobs.retain { j => j.id != job_id || j.status is .Active }
+            .Redraw
+        }
+        .QueueClearDone => {
+            s.jobs.retain { j => !(j.status is .Done | .Failed) }
+            s.set_toast("Cleared finished jobs")
+            .Redraw
+        }
+        .ToggleWeakPc => { s.settings.weak_pc = !s.settings.weak_pc; .Redraw }
+        .CycleConcurrency => {
+            s.settings.concurrency = match s.settings.concurrency {
+                1 => 2
+                2 => 4
+                4 => 8
+                _ => 1
+            }
+            .Redraw
+        }
+        .CycleMerge => { s.settings.merge_format = s.settings.merge_format.cycle(); .Redraw }
+        .CycleAudio => { s.settings.audio_codec = s.settings.audio_codec.cycle(); .Redraw }
+        .ToggleWriteSubs => { s.settings.write_subs = !s.settings.write_subs; .Redraw }
+        .ToggleWriteAutoSubs => { s.settings.write_auto_subs = !s.settings.write_auto_subs; .Redraw }
+        .CycleSubFmt => { s.settings.sub_format = s.settings.sub_format.cycle(); .Redraw }
+        .ToggleEmbedSubs => { s.settings.embed_subs = !s.settings.embed_subs; .Redraw }
+        .ToggleEmbedChapters => { s.settings.embed_chapters = !s.settings.embed_chapters; .Redraw }
+        .ToggleInfoJson => { s.settings.write_info_json = !s.settings.write_info_json; .Redraw }
+        .ToggleThumb => { s.settings.write_thumbnail = !s.settings.write_thumbnail; .Redraw }
+        .ToggleDesc => { s.settings.write_description = !s.settings.write_description; .Redraw }
+        .ToggleBidi => { s.settings.bidi_enabled = !s.settings.bidi_enabled; .Redraw }
+        .ToggleAscii => { s.settings.ascii = !s.settings.ascii; .Redraw }
+        .CycleHl => {
+            s.settings.hl = match s.settings.hl {
+                "en" => "ar"
+                "ar" => "fr"
+                "fr" => "es"
+                _ => "en"
+            }
+            .Redraw
+        }
+        .OpenHelp => { s.modal = .Some(.Help); .Redraw }
+        .CloseModal => { s.modal = .None; .Redraw }
+        .WorkerFeedOk { mode, query_or_url, page, append } => {
+            s.search_busy = false
+            s.feed_mode = mode
+            s.active_target = .Some(query_or_url)
+            s.page_title = page.title
+            s.continuation = page.continuation
+            if append {
+                for item in page.items {
+                    s.results.push(item.clone())
+                }
+                s.set_toast("Loaded ${s.results.len()} items")
+            } else {
+                s.results = page.items
+                s.selected_card = 0
+                s.search_scroll = 0
+                s.set_toast("Found ${s.results.len()} result(s)")
+            }
+            apply_client_sort(mut s)
+            .Redraw
+        }
+        .WorkerInfoOk { result } => {
+            s.info_busy = false
+            s.selected_format = 0
+            s.info_scroll = 0
+            let t = result.item.title.clone()
+            let nf = result.item.formats.len()
+            s.info_result = .Some(result)
+            s.set_toast("Loaded $nf formats: $t")
+            .Redraw
+        }
+        .WorkerError { context, message } => {
+            s.search_busy = false
+            s.info_busy = false
+            s.modal = .Some(.Error { title: context, message })
+            .Redraw
+        }
+        .WorkerJobProgress { job_id, detail } => {
+            for j in mut s.jobs {
+                if j.id == job_id {
+                    j.status = .Active
+                    j.detail = detail
+                    break
+                }
+            }
+            .Redraw
+        }
+        .WorkerJobDone { job_id, path, bytes } => {
+            for j in mut s.jobs {
+                if j.id == job_id {
+                    j.status = .Done
+                    j.out_path = path.clone()
+                    j.bytes = bytes
+                    j.detail = "complete (${fmt_bytes(bytes)})"
+                    s.set_toast("Done: ${j.title}")
+                    break
+                }
+            }
+            .Redraw
+        }
+        .WorkerJobFailed { job_id, message } => {
+            for j in mut s.jobs {
+                if j.id == job_id {
+                    j.status = .Failed
+                    j.detail = message.clone()
+                    s.set_toast("Failed: ${j.title}")
+                    break
+                }
+            }
+            .Redraw
+        }
+    }
+}

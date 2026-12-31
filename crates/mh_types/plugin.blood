@@ -121,7 +121,7 @@ pub fn HttpResponse.text(resp: HttpResponse) -> str fails { PluginError } {
 }
 
 /// Capabilities injected by the host runtime into every plugin call.
-pub service HostServices {
+pub shareable service HostServices {
     fn http(req: HttpRequest) -> HttpResponse fails { PluginError }
     fn cache_get(key: str) -> Option<Vec<u8>> fails { PluginError }
     fn cache_set(key: str, value: [u8], ttl_secs: u64) fails { PluginError }

@@ -12,6 +12,7 @@ Workspace {
         "plugins/mh_plugin_youtube"
         "apps/mh_cli"
         "apps/mh_launcher"
+        "apps/mh_tui"
     ]
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }

@@ -1,0 +1,514 @@
+/// Declarative `tui.View<AppMsg>` screens for `mhb-tui`:
+/// animated splash intro, pill header, keycap footer, 5 interactive tabs
+/// (Search/URL, Info, SQ, Queue, Settings), Arabic glyph shaping/BiDi, and modals.
+namespace mh_tui
+
+priv fn disp(s: str, bidi: bool) -> str {
+    shape_display(s, bidi)
+}
+
+priv fn truncate_cells(s: str, max_chars: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    for ch in s.chars() {
+        if count >= max_chars {
+            out.push("…")
+            break
+        }
+        out.push_char(ch)
+        count += 1
+    }
+    out
+}
+
+priv fn draw_intro(s: AppState, th: MhTheme, mut v: tui.View<AppMsg>) {
+    let progress = ((18u64.saturating_sub(s.intro_ticks_left)) * 1000) / 18
+    v.col_keyed("intro", width: .Fill, height: .Fill, align: .Center, justify: .Center, gap: 1, background: th.bg_canvas) { v =>
+        v.text(" __  __          _ _       _   _       _     ", foreground: th.pulse_color(s.tick), bold: true)
+        v.text("|  \\/  | ___  __| (_) __ _| | | |_   _| |__  ", foreground: th.accent, bold: true)
+        v.text("| |\\/| |/ _ \\/ _` | |/ _` | |_| | | | | '_ \\ ", foreground: th.accent, bold: true)
+        v.text("| |  | |  __/ (_| | | (_| |  _  | |_| | |_) |", foreground: th.accent_alt, bold: true)
+        v.text("|_|  |_|\\___|\\__,_|_|\\__,_|_| |_|\\__,_|_.__/ ", foreground: th.accent_alt, bold: true)
+        v.spacer(.fixed(1), .fixed(1))
+        v.text("BLOOD 0.0.28  ·  AWS-LC TLS 1.3  ·  ZERO-FFMPEG MUX  ·  ARABIC BIDI", foreground: th.fg_secondary, bold: true)
+        v.box_keyed("intro-bar", width: .fixed(52), height: .fixed(1)) { v =>
+            v.progress(width: .Fill, permille: progress.to_u16(), foreground: th.pulse_color(s.tick), track_color: th.bg_elevated)
+        }
+        v.button("intro-skip", "Enter / click to launch", .DismissIntro, foreground: th.fg_primary, background: th.bg_elevated, padding: .x(2))
+    }
+}
+
+priv fn draw_header(s: AppState, th: MhTheme, mut v: tui.View<AppMsg>) {
+    let sq_n = s.sq.len()
+    let active_n = s.active_job_count()
+    v.row_keyed("header", width: .Fill, height: .fixed(2), gap: 1, align: .Center, background: th.bg_panel, padding: .x(1)) { v =>
+        v.text(" ${th.brand_emblem()} MediaHub ", foreground: th.pulse_color(s.tick), background: th.bg_panel, bold: true)
+        let tabs: [Tab; 5] = [.Search, .Info, .Sq, .Queue, .Settings]
+        for ti in 0..5 {
+            let tab = tabs[ti]
+            let lbl = if tab is .Sq && sq_n > 0 {
+                "${tab.label()} ($sq_n)"
+            } else if tab is .Queue && active_n > 0 {
+                "${th.pulse_dot(s.tick)} ${tab.label()} ($active_n)"
+            } else {
+                tab.label()
+            }
+            let active = s.tab == tab
+            v.button(
+                "tab-$ti",
+                lbl,
+                AppMsg.SwitchTab { tab },
+                foreground: if active { th.on_accent_fg() } else { th.fg_secondary },
+                background: if active { th.accent } else { th.bg_elevated },
+                bold: active,
+                padding: .x(1),
+            )
+        }
+        v.spacer(.Fill, .fixed(1))
+        if s.input_mode is .Editing {
+            v.badge("${th.pulse_dot(s.tick)} EDIT", th.pill(th.on_accent_fg(), th.warning, true))
+        } else {
+            v.badge("${th.brand_emblem()} NAV", th.pill(th.fg_primary, th.bg_elevated, true))
+        }
+    }
+    v.divider(foreground: th.border_idle, border: .Single)
+}
+
+priv fn draw_footer(s: AppState, th: MhTheme, mut v: tui.View<AppMsg>) {
+    v.divider(foreground: th.border_idle, border: .Single)
+    v.col_keyed("footer", width: .Fill, height: .fixed(2), background: th.bg_panel, padding: .x(1)) { v =>
+        // Row 0: toast or compact status pills
+        v.row_keyed("status", width: .Fill, height: .fixed(1), gap: 1, align: .Center) { v =>
+            if s.toast.clone() is .Some((msg, _)) {
+                v.text("${th.pulse_dot(s.tick)} ", foreground: th.success, bold: true)
+                v.text_untrusted(disp(msg, s.settings.bidi_enabled), foreground: th.fg_primary, bold: true)
+            } else {
+                v.badge("OUT ${s.settings.output_dir}", th.pill(th.fg_secondary, th.bg_elevated, false))
+                v.badge(
+                    if s.settings.weak_pc { "WEAK-PC ON" } else { "WEAK-PC OFF" },
+                    th.pill(if s.settings.weak_pc { th.warning } else { th.fg_muted }, th.bg_elevated, s.settings.weak_pc),
+                )
+                v.badge("J=${s.settings.concurrency}", th.pill(th.info, th.bg_elevated, false))
+                v.badge(
+                    if s.settings.bidi_enabled { "BIDI ON" } else { "BIDI OFF" },
+                    th.pill(if s.settings.bidi_enabled { th.accent } else { th.fg_muted }, th.bg_elevated, false),
+                )
+                v.badge(s.settings.merge_format.label(), th.pill(th.accent_alt, th.bg_elevated, false))
+            }
+            v.spacer(.Fill, .fixed(1))
+            if s.search_busy || s.info_busy {
+                v.text("${th.spinner(s.tick)} working", foreground: th.accent, bold: true)
+            }
+        }
+        // Row 1: keycap hints
+        let hints: str = match s.input_mode {
+            .Editing => "Type query (Arabic supported) · Enter submit · Backspace erase · Ctrl+U clear · Esc done"
+            .Normal => match s.tab {
+                .Search => "/ edit · j/k move · Space check · i info · d download · s SQ · n more · b back · 1-5 tabs · ? help · q quit"
+                .Info => "j/k format · Enter/f queue selected · d best · a audio · s SQ · 1-5 tabs · q quit"
+                .Sq => "Click ▲/▼/✕ · Download All · 1-5 tabs · q quit"
+                .Queue => "Click Retry / Remove / Clear Done · 1-5 tabs · q quit"
+                .Settings => "Click any setting pill to toggle/cycle · Edit Output Dir · 1-5 tabs · q quit"
+            }
+        }
+        v.text(hints, foreground: th.fg_muted)
+    }
+}
+
+priv fn draw_search_tab(s: AppState, th: MhTheme, mut v: tui.View<AppMsg>) {
+    let bidi = s.settings.bidi_enabled
+    let editing_search = s.input_mode is .Editing && s.edit_target is .SearchInput
+    v.col_keyed("tab-search", width: .Fill, height: .Fill, gap: 1, padding: .all(1)) { v =>
+        // Search / URL input bar (with live Arabic glyph shaping!)
+        v.row_keyed("search-bar", width: .Fill, height: .fixed(3), gap: 1, align: .Center) { v =>
+            let border_col = if editing_search { th.warning } else { th.accent }
+            let box_bg = if editing_search { th.bg_elevated } else { th.bg_panel }
+            let display_raw = if s.search_input.is_empty() {
+                "Type YouTube search (e.g. الوايلي or El Waili), URL, or video ID..."
+            } else {
+                disp(s.search_input, bidi)
+            }
+            let cursor_suffix = if editing_search { "▌" } else { "" }
+            v.row_keyed(
+                "search-field",
+                width: .Fill,
+                height: .fixed(3),
+                background: box_bg,
+                border: th.border_kind(),
+                border_color: border_col,
+                padding: .x(1),
+                align: .Center,
+            ) { v =>
+                v.text_with_suffix(
+                    display_raw,
+                    cursor_suffix,
+                    width: .Fill,
+                    foreground: if s.search_input.is_empty() { th.fg_muted } else { th.fg_primary },
+                    bold: !s.search_input.is_empty(),
+                )
+            }
+            v.button("btn-edit-search", "Edit /", AppMsg.StartEdit { target: .SearchInput }, foreground: th.fg_primary, background: th.bg_elevated, padding: .x(1))
+            v.button("btn-go", if s.search_busy { "${th.spinner(s.tick)} Go" } else { "Search" }, .SubmitSearch, foreground: th.on_accent_fg(), background: th.accent, bold: true, padding: .x(2))
+        }
+
+        // Filter & action pills
+        v.row_keyed("filter-bar", width: .Fill, height: .fixed(1), gap: 1, align: .Center) { v =>
+            v.button("f-sort", "Sort: ${s.sort.label()}", .CycleSort, foreground: th.accent, background: th.bg_elevated, padding: .x(1))
+            v.button("f-date", "Date: ${s.upload_date.label()}", .CycleDate, foreground: th.info, background: th.bg_elevated, padding: .x(1))
+            v.button("f-type", "Type: ${s.kind.label()}", .CycleType, foreground: th.accent_alt, background: th.bg_elevated, padding: .x(1))
+            v.button("f-dur", "Dur: ${s.duration.label()}", .CycleDuration, foreground: th.warning, background: th.bg_elevated, padding: .x(1))
+            v.spacer(.Fill, .fixed(1))
+            if !s.checked_ids.is_empty() {
+                v.button("btn-add-chk", "+SQ (${s.checked_ids.len()})", .AddCheckedToSq, foreground: th.on_accent_fg(), background: th.success, bold: true, padding: .x(1))
+            }
+            if !s.history.is_empty() {
+                v.button("btn-back", "← Back", .NavBack, foreground: th.fg_primary, background: th.bg_elevated, padding: .x(1))
+            }
+            if s.continuation.is_some() {
+                v.button("btn-more", "Load More", .LoadMore, foreground: th.fg_primary, background: th.bg_elevated, padding: .x(1))
+            }
+        }
+
+        // Results header summary
+        let mode_lbl = match s.feed_mode {
+            .Search => "SEARCH"
+            .Browse => "BROWSE"
+        }
+        let header_title = if s.page_title.clone() is .Some(pt) {
+            "$mode_lbl · ${disp(pt, bidi)} · ${s.results.len()} item(s)"
+        } else {
+            "$mode_lbl · ${s.results.len()} item(s)"
+        }
+        v.text_untrusted(header_title, foreground: th.fg_secondary, bold: true)
+
+        // Scrollable results list
+        v.scroll("results-scroll", tui.Scroll { width: .Fill, height: .Fill, offset_y: s.search_scroll, background: th.bg_canvas, border: th.border_kind(), border_color: th.border_idle, padding: .x(1) }) { v =>
+            if s.results.is_empty() {
+                v.col_keyed("empty-results", width: .Fill, padding: .all(2), align: .Center, gap: 1) { v =>
+                    if s.search_busy {
+                        v.text("${th.spinner(s.tick)} Querying YouTube InnerTube...", foreground: th.accent, bold: true)
+                    } else {
+                        v.text("No results yet. Press / to search, paste a YouTube URL or playlist, or enter a video ID.", foreground: th.fg_muted)
+                        v.text("Arabic queries like الوايلي are shaped & reordered automatically (toggle BIDI in Settings).", foreground: th.fg_muted)
+                    }
+                }
+            } else {
+                for i in 0..s.results.len() {
+                    let c = s.results[i].clone()
+                    let is_sel = i == s.selected_card
+                    let is_chk = s.is_card_checked(c.id)
+                    let row_bg = if is_sel { th.bg_selected } else { th.row_bg(i) }
+                    let kind_col = match c.kind {
+                        .Video => th.accent
+                        .Channel => th.accent_alt
+                        .Playlist => th.success
+                        .Live => th.danger
+                    }
+                    let title_disp = truncate_cells(disp(c.title, bidi), 56)
+                    let ch_disp = truncate_cells(disp(c.channel_name ?? "—", bidi), 20)
+                    let meta = "${ch_disp} · ${c.duration_text ?? "—"} · ${c.view_count_text ?? "—"}"
+                    v.row_keyed("card-$i", width: .Fill, height: .fixed(2), gap: 1, align: .Center, background: row_bg, padding: .x(1)) { v =>
+                        v.button(
+                            "chk-$i",
+                            if is_chk { th.checked() } else { th.unchecked() },
+                            AppMsg.ToggleCardCheck { index: i },
+                            foreground: if is_chk { th.success } else { th.fg_muted },
+                            background: row_bg,
+                            padding: .zero(),
+                        )
+                        v.badge(card_kind_badge(c.kind), th.pill(th.on_accent_fg(), kind_col, true))
+                        v.col_keyed("cm-$i", width: .Fill) { v =>
+                            v.text_untrusted(title_disp, foreground: th.fg_primary, bold: is_sel)
+                            v.text_untrusted(meta, foreground: th.fg_muted)
+                        }
+                        v.button("ins-$i", "Info", AppMsg.InspectCard { index: i }, foreground: th.accent, background: th.bg_elevated, padding: .x(1))
+                        if c.kind is .Video {
+                            v.button("sq-$i", "+SQ", AppMsg.AddCardToSq { index: i }, foreground: th.warning, background: th.bg_elevated, padding: .x(1))
+                            v.button("dl-$i", "DL", AppMsg.QuickDownloadCard { index: i }, foreground: th.on_accent_fg(), background: th.success, bold: true, padding: .x(1))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_info_tab(s: AppState, th: MhTheme, mut v: tui.View<AppMsg>) {
+    let bidi = s.settings.bidi_enabled
+    v.col_keyed("tab-info", width: .Fill, height: .Fill, gap: 1, padding: .all(1)) { v =>
+        if s.info_busy {
+            v.col_keyed("info-busy", width: .Fill, height: .Fill, align: .Center, justify: .Center, gap: 1) { v =>
+                v.text("${th.spinner(s.tick)} Extracting video metadata & formats...", foreground: th.accent, bold: true)
+            }
+            return
+        }
+        let .Some(res) = s.info_result.clone() else {
+            v.col_keyed("info-empty", width: .Fill, height: .Fill, align: .Center, justify: .Center, gap: 1) { v =>
+                v.text("No video loaded yet. Pick a result in Search/URL and press i or click Info.", foreground: th.fg_muted)
+            }
+            return
+        }
+        let item = res.item
+        // Summary card
+        v.col_keyed("info-head", width: .Fill, background: th.bg_panel, border: th.border_kind(), border_color: th.accent, padding: .all(1), gap: 1) { v =>
+            v.text_untrusted(disp(item.title, bidi), foreground: th.fg_primary, bold: true, wrap: true)
+            v.row_keyed("info-meta", width: .Fill, gap: 1, align: .Center) { v =>
+                v.badge(disp(item.channel_name ?? "Unknown", bidi), th.pill(th.accent, th.bg_elevated, true))
+                if item.duration_secs is .Some(d) {
+                    v.badge(fmt_duration(d), th.pill(th.fg_primary, th.bg_elevated, false))
+                }
+                if item.view_count is .Some(vc) {
+                    v.badge("${fmt_count(vc)} views", th.pill(th.info, th.bg_elevated, false))
+                }
+                if item.like_count is .Some(lc) {
+                    v.badge("${fmt_count(lc)} likes", th.pill(th.success, th.bg_elevated, false))
+                }
+                v.badge("${item.formats.len()} fmts", th.pill(th.warning, th.bg_elevated, false))
+                v.badge("${item.subtitles.len()} subs", th.pill(th.accent_alt, th.bg_elevated, false))
+                v.badge("${item.chapters.len()} ch", th.pill(th.fg_secondary, th.bg_elevated, false))
+            }
+            v.row_keyed("info-actions", width: .Fill, gap: 1, align: .Center) { v =>
+                v.button("i-best", "Download Best", .QueueInfoBest, foreground: th.on_accent_fg(), background: th.success, bold: true, padding: .x(2))
+                v.button("i-audio", "Download Audio", .QueueInfoAudio, foreground: th.on_accent_fg(), background: th.accent, bold: true, padding: .x(1))
+                v.button("i-fmt", "Queue Selected Fmt", .QueueInfoSelectedFmt, foreground: th.fg_primary, background: th.bg_elevated, padding: .x(1))
+                v.button("i-sq", "+ Add to SQ", .AddInfoToSq, foreground: th.warning, background: th.bg_elevated, padding: .x(1))
+            }
+        }
+
+        // Formats table
+        v.text("Formats (click row to select, then Queue Selected Fmt):", foreground: th.fg_secondary, bold: true)
+        v.scroll("info-fmts", tui.Scroll { width: .Fill, height: .Fill, offset_y: s.info_scroll, background: th.bg_canvas, border: th.border_kind(), border_color: th.border_idle, padding: .x(1) }) { v =>
+            let max_show = if item.formats.len() > 80 { 80 } else { item.formats.len() }
+            for i in 0..max_show {
+                let f = item.formats[i].clone()
+                let sel = i == s.selected_format
+                let bg = if sel { th.bg_selected } else { th.row_bg(i) }
+                let kind_lbl = if f.has_video && f.has_audio { "V+A" } else if f.has_video { "VID" } else { "AUD" }
+                let res_lbl = match (f.width, f.height) {
+                    (.Some(w), .Some(h)) => "${w}x$h"
+                    (.None, .Some(h)) => "${h}p"
+                    _ => "audio"
+                }
+                let codecs = "${f.video_codec ?? "-"}/${f.audio_codec ?? "-"}"
+                let size_lbl = fmt_bytes(f.content_length ?? 0)
+                let lang_lbl = if f.language is .Some(l) { " [$l]" } else { "" }
+                let drc_lbl = if f.is_drc { " DRC" } else { "" }
+                let line = "${f.format_id}  $kind_lbl  ${f.container}  $res_lbl  $codecs  $size_lbl$lang_lbl$drc_lbl"
+                v.button(
+                    "fmt-$i",
+                    line,
+                    AppMsg.SelectFormat { index: i },
+                    width: .Fill,
+                    foreground: if sel { th.fg_primary } else { th.fg_secondary },
+                    background: bg,
+                    bold: sel,
+                    padding: .x(1),
+                )
+            }
+        }
+    }
+}
+
+priv fn draw_sq_tab(s: AppState, th: MhTheme, mut v: tui.View<AppMsg>) {
+    let bidi = s.settings.bidi_enabled
+    v.col_keyed("tab-sq", width: .Fill, height: .Fill, gap: 1, padding: .all(1)) { v =>
+        v.row_keyed("sq-bar", width: .Fill, height: .fixed(1), gap: 1, align: .Center) { v =>
+            v.text("Staging Queue (${s.sq.len()} item(s))", foreground: th.accent, bold: true)
+            v.spacer(.Fill, .fixed(1))
+            v.button("sq-all", "Download All", .SqDownloadAll, foreground: th.on_accent_fg(), background: th.success, bold: true, padding: .x(2))
+            v.button("sq-clr", "Clear SQ", .SqClear, foreground: th.danger, background: th.bg_elevated, padding: .x(1))
+        }
+        v.scroll("sq-list", tui.Scroll { width: .Fill, height: .Fill, background: th.bg_canvas, border: th.border_kind(), border_color: th.border_idle, padding: .x(1) }) { v =>
+            if s.sq.is_empty() {
+                v.col_keyed("sq-empty", width: .Fill, padding: .all(2), align: .Center) { v =>
+                    v.text("SQ is empty. Select videos in Search/URL (+SQ or press s) or Info to stage a batch.", foreground: th.fg_muted)
+                }
+            } else {
+                for i in 0..s.sq.len() {
+                    let e = s.sq[i].clone()
+                    let bg = th.row_bg(i)
+                    v.row_keyed("sq-row-$i", width: .Fill, height: .fixed(2), gap: 1, align: .Center, background: bg, padding: .x(1)) { v =>
+                        v.badge("#${i + 1}", th.pill(th.accent, th.bg_elevated, true))
+                        v.col_keyed("sq-meta-$i", width: .Fill) { v =>
+                            v.text_untrusted(truncate_cells(disp(e.title, bidi), 56), foreground: th.fg_primary, bold: true)
+                            v.text_untrusted("${disp(e.channel, bidi)} · ${e.duration_text} · fmt=${e.format_spec}", foreground: th.fg_muted)
+                        }
+                        v.button("sq-up-$i", "▲", AppMsg.SqMoveUp { index: i }, foreground: th.fg_primary, background: th.bg_elevated, padding: .x(1))
+                        v.button("sq-dn-$i", "▼", AppMsg.SqMoveDown { index: i }, foreground: th.fg_primary, background: th.bg_elevated, padding: .x(1))
+                        v.button("sq-rm-$i", "✕", AppMsg.SqRemove { index: i }, foreground: th.danger, background: th.bg_elevated, padding: .x(1))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_queue_tab(s: AppState, th: MhTheme, mut v: tui.View<AppMsg>) {
+    let bidi = s.settings.bidi_enabled
+    v.col_keyed("tab-queue", width: .Fill, height: .Fill, gap: 1, padding: .all(1)) { v =>
+        v.row_keyed("q-bar", width: .Fill, height: .fixed(1), gap: 1, align: .Center) { v =>
+            v.text("Download Queue (${s.jobs.len()} total, ${s.active_job_count()} pending/running)", foreground: th.accent, bold: true)
+            v.spacer(.Fill, .fixed(1))
+            v.button("q-clr", "Clear Done", .QueueClearDone, foreground: th.fg_primary, background: th.bg_elevated, padding: .x(1))
+        }
+        v.scroll("q-list", tui.Scroll { width: .Fill, height: .Fill, background: th.bg_canvas, border: th.border_kind(), border_color: th.border_idle, padding: .x(1) }) { v =>
+            if s.jobs.is_empty() {
+                v.col_keyed("q-empty", width: .Fill, padding: .all(2), align: .Center) { v =>
+                    v.text("No downloads queued yet. Press d on a search result or click Download Best in Info.", foreground: th.fg_muted)
+                }
+            } else {
+                for i in 0..s.jobs.len() {
+                    let j = s.jobs[i].clone()
+                    let bg = th.row_bg(i)
+                    let st_col = match j.status {
+                        .Queued => th.info
+                        .Active => th.warning
+                        .Done => th.success
+                        .Failed => th.danger
+                    }
+                    let pm: u16 = match j.status {
+                        .Queued => 50
+                        .Active => (250 + ((s.tick * 40) % 650)).to_u16()
+                        .Done => 1000
+                        .Failed => 1000
+                    }
+                    v.col_keyed("job-$i", width: .Fill, gap: 0, background: bg, padding: .x(1)) { v =>
+                        v.row_keyed("job-top-$i", width: .Fill, height: .fixed(1), gap: 1, align: .Center) { v =>
+                            v.badge("#${j.id} ${j.status.label()}", th.pill(th.on_accent_fg(), st_col, true))
+                            v.text_untrusted(truncate_cells(disp(j.title, bidi), 48), width: .Fill, foreground: th.fg_primary, bold: true)
+                            if j.status is .Failed {
+                                v.button("j-rt-${j.id}", "Retry", AppMsg.QueueRetry { job_id: j.id }, foreground: th.warning, background: th.bg_elevated, padding: .x(1))
+                            }
+                            if !(j.status is .Active) {
+                                v.button("j-rm-${j.id}", "✕", AppMsg.QueueRemove { job_id: j.id }, foreground: th.danger, background: th.bg_elevated, padding: .x(1))
+                            }
+                        }
+                        v.progress(width: .Fill, permille: pm, foreground: st_col, track_color: th.bg_elevated)
+                        v.text_untrusted("${j.detail}  ·  fmt=${j.format_spec}  ·  merge=${j.merge_format}  ·  audio=${j.audio_codec}", foreground: th.fg_muted)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_toggle_row(key: str, label: str, val: str, on: bool, move msg: AppMsg, th: MhTheme, mut v: tui.View<AppMsg>) {
+    v.row_keyed("set-r-$key", width: .Fill, height: .fixed(1), gap: 1, align: .Center) { v =>
+        v.text(label, width: .fixed(24), foreground: th.fg_secondary)
+        v.button(
+            "set-b-$key",
+            val,
+            move msg,
+            foreground: if on { th.on_accent_fg() } else { th.fg_primary },
+            background: if on { th.accent } else { th.bg_elevated },
+            bold: on,
+            padding: .x(2),
+        )
+    }
+}
+
+priv fn draw_settings_tab(s: AppState, th: MhTheme, mut v: tui.View<AppMsg>) {
+    let st = s.settings.clone()
+    let editing_out = s.input_mode is .Editing && s.edit_target is .OutputDir
+    v.scroll("tab-settings", tui.Scroll { width: .Fill, height: .Fill, background: th.bg_canvas, padding: .all(1) }) { v =>
+        v.col_keyed("set-col", width: .Fill, gap: 1) { v =>
+            v.row_keyed("set-out", width: .Fill, height: .fixed(1), gap: 1, align: .Center) { v =>
+                v.text("Output Directory", width: .fixed(24), foreground: th.fg_secondary)
+                let disp_out = if editing_out { "${st.output_dir}▌" } else { st.output_dir.clone() }
+                v.badge(disp_out, th.pill(th.fg_primary, if editing_out { th.warning } else { th.bg_elevated }, editing_out))
+                v.button("set-out-edit", "Edit", AppMsg.StartEdit { target: .OutputDir }, foreground: th.fg_primary, background: th.bg_elevated, padding: .x(1))
+            }
+            v.row_keyed("set-grid", width: .Fill, gap: 2, align: .Start) { v =>
+                v.col_keyed("set-left", width: .Fill, gap: 1, background: th.bg_panel, border: th.border_kind(), border_color: th.border_idle, padding: .all(1)) { v =>
+                    v.text("Download & Mux", foreground: th.accent, bold: true)
+                    draw_toggle_row("weak", "Weak-PC Mode", if st.weak_pc { "ON" } else { "OFF" }, st.weak_pc, .ToggleWeakPc, th, mut v)
+                    draw_toggle_row("conc", "Concurrency", "${st.concurrency}", true, .CycleConcurrency, th, mut v)
+                    draw_toggle_row("merge", "Merge Format", st.merge_format.label(), !(st.merge_format is .Auto), .CycleMerge, th, mut v)
+                    draw_toggle_row("audio", "Audio Codec", st.audio_codec.label(), !(st.audio_codec is .Copy), .CycleAudio, th, mut v)
+                    draw_toggle_row("hl", "Interface Lang (hl)", st.hl, true, .CycleHl, th, mut v)
+                    draw_toggle_row("bidi", "Arabic Shaping / BiDi", if st.bidi_enabled { "ON" } else { "OFF" }, st.bidi_enabled, .ToggleBidi, th, mut v)
+                    draw_toggle_row("ascii", "ASCII Theme Mode", if st.ascii { "ON" } else { "OFF" }, st.ascii, .ToggleAscii, th, mut v)
+                }
+                v.col_keyed("set-right", width: .Fill, gap: 1, background: th.bg_panel, border: th.border_kind(), border_color: th.border_idle, padding: .all(1)) { v =>
+                    v.text("Subtitles & Sidecars", foreground: th.accent_alt, bold: true)
+                    draw_toggle_row("wsub", "Write Manual Subs", if st.write_subs { "ON" } else { "OFF" }, st.write_subs, .ToggleWriteSubs, th, mut v)
+                    draw_toggle_row("wasub", "Write Auto Subs", if st.write_auto_subs { "ON" } else { "OFF" }, st.write_auto_subs, .ToggleWriteAutoSubs, th, mut v)
+                    draw_toggle_row("sfmt", "Subtitle Format", st.sub_format.label(), true, .CycleSubFmt, th, mut v)
+                    draw_toggle_row("esub", "Embed Subtitles", if st.embed_subs { "ON" } else { "OFF" }, st.embed_subs, .ToggleEmbedSubs, th, mut v)
+                    draw_toggle_row("ech", "Embed Chapters", if st.embed_chapters { "ON" } else { "OFF" }, st.embed_chapters, .ToggleEmbedChapters, th, mut v)
+                    draw_toggle_row("info", "Write .info.json", if st.write_info_json { "ON" } else { "OFF" }, st.write_info_json, .ToggleInfoJson, th, mut v)
+                    draw_toggle_row("thmb", "Write Thumbnail", if st.write_thumbnail { "ON" } else { "OFF" }, st.write_thumbnail, .ToggleThumb, th, mut v)
+                    draw_toggle_row("desc", "Write Description", if st.write_description { "ON" } else { "OFF" }, st.write_description, .ToggleDesc, th, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_modal(modal: ModalKind, bidi: bool, th: MhTheme, mut v: tui.View<AppMsg>) {
+    let border_col = match modal {
+        .Help => th.accent
+        .Error { .. } => th.danger
+    }
+    v.overlay(
+        "modal",
+        tui.Overlay {
+            width: .fixed(68)
+            height: .Hug
+            background: th.bg_panel
+            border: th.border_kind()
+            border_color: border_col
+            padding: .all(1)
+            gap: 1
+            anchor: .Center
+        },
+    ) { v =>
+        v.on_backdrop_click(.CloseModal)
+        match modal {
+            .Help => {
+                v.text("MediaHub Blood TUI — Keybindings", foreground: th.accent, bold: true)
+                v.divider(foreground: th.border_idle, border: .Single)
+                v.text("1–5           Switch tabs (Search/URL, Info, SQ, Queue, Settings)", foreground: th.fg_primary)
+                v.text("/ or e        Edit search / URL bar (supports Arabic + paste)", foreground: th.fg_primary)
+                v.text("j/k or ↑/↓    Move selected card or format row", foreground: th.fg_primary)
+                v.text("Space         Toggle check mark on current card (for bulk +SQ)", foreground: th.fg_primary)
+                v.text("i or Enter    Inspect video (or browse channel/playlist)", foreground: th.fg_primary)
+                v.text("d             Quick-download selected video (or best in Info)", foreground: th.fg_primary)
+                v.text("s             Add selected video to SQ staging queue", foreground: th.fg_primary)
+                v.text("n / b         Load next page / Go back in Search history", foreground: th.fg_primary)
+                v.text("? / Esc / q   Help / Close modal / Quit", foreground: th.fg_primary)
+            }
+            .Error { title, message } => {
+                v.text_untrusted("Error: $title", foreground: th.danger, bold: true)
+                v.divider(foreground: th.border_idle, border: .Single)
+                v.text_untrusted(disp(message, bidi), foreground: th.fg_primary, wrap: true)
+            }
+        }
+        v.row_keyed("modal-foot", width: .Fill, justify: .End) { v =>
+            v.button("modal-ok", "Close (Esc)", .CloseModal, foreground: th.on_accent_fg(), background: border_col, bold: true, padding: .x(2))
+        }
+    }
+}
+
+/// Top-level `draw` entry point passed to `tui.run` and `tui.TestApp.draw`.
+pub fn draw_app(s: AppState, mut v: tui.View<AppMsg>) {
+    let th = MhTheme.new(s.settings.ascii)
+    if s.intro_ticks_left > 0 {
+        draw_intro(s, th, mut v)
+        return
+    }
+    v.col_keyed("root", width: .Fill, height: .Fill, background: th.bg_canvas) { v =>
+        draw_header(s, th, mut v)
+        match s.tab {
+            .Search => draw_search_tab(s, th, mut v)
+            .Info => draw_info_tab(s, th, mut v)
+            .Sq => draw_sq_tab(s, th, mut v)
+            .Queue => draw_queue_tab(s, th, mut v)
+            .Settings => draw_settings_tab(s, th, mut v)
+        }
+        draw_footer(s, th, mut v)
+        if s.modal.clone() is .Some(m) {
+            draw_modal(m, s.settings.bidi_enabled, th, mut v)
+        }
+    }
+}

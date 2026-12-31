@@ -4,7 +4,7 @@ A clean-room, code-by-code rewrite of [`mediahub-rs`](https://github.com/MarwanM
 
 > **Result headline:** `mhb.exe` is **4.10 MiB** (**2.27× smaller** than Rust release `mh.exe` at 9.31 MiB), starts in **6.4 ms p50** (**148× faster** than `yt-dlp` at 948 ms), achieves **100% format recall** vs `yt-dlp` (`44/44` on 4K `dQw4w9WgXcQ`, `200/200` on multi-audio `0e3GPea1Tyg`), passes **native MP4 (AV1+AAC) and WebM (VP9+Opus) muxing with zero `ffmpeg` on `PATH`**, extracts **likes + chapters + 161–173 subtitles**, and passes **19/19** native Blood unit tests.
 
-## Architecture (9 Blood Packages)
+## Architecture (10 Blood Packages)
 
 See [`DEEP_ANALYSIS.md`](DEEP_ANALYSIS.md) for the complete architecture analysis of `mediahub-rs` and the 13 subtle bugs discovered and fixed during the rewrite.
 
@@ -18,6 +18,7 @@ See [`DEEP_ANALYSIS.md`](DEEP_ANALYSIS.md) for the complete architecture analysi
 | `mh_dl` | `crates/mh_dl/` | O(1)-RAM positional streaming chunk writer (`Fs.open`/`write_at`/`sync(.Ordered)`/`rename`), `.part.meta` v3 resume, pure-Blood FIPS-197 AES-128-CBC + PKCS#7 HLS decryption, JSON3/VTT/SRT subtitles, `ffmpeg` fallback |
 | `mh_plugin_youtube` | `plugins/mh_plugin_youtube/` | InnerTube extractor (`VISIONOS`/`ANDROID_VR`/`WEB`/`TV` matrix), `next` metadata (likes + chapters), multilingual search + filters + pagination, playlist/channel browse, PO-token hook |
 | `mh_cli` | `apps/mh_cli/` | Full CLI (`info`, `formats`, `search`, `browse`, `download`, `plugins list`), dash-leading ID support, Windows/POSIX `-o` templates, `--skip-download`, `--download-archive`, sidecars, embeds, AWS-LC TLS 1.3 |
+| `mh_tui` | `apps/mh_tui/` | Interactive TUI (`mhb-tui.exe`, **4.64 MiB** vs `9.60 MiB` Rust `mh-tui.exe`) on Blood's `tui` + `terminal` pure-Blood Win32 Console backend: 5 pill tabs (`Search/URL`, `Info`, `SQ`, `Queue`, `Settings`), splash intro, background worker + `WakeChannel`, pure-Blood Arabic glyph shaping & BiDi reordering (incl. Lam-Alef ligatures), keyboard + mouse navigation |
 | `mh_launcher` | `apps/mh_launcher/` | Launch manifest validation + minimal stub binary (`120.5 KiB`) |
 
 ## Build & Test
@@ -28,6 +29,7 @@ Requires [Blood](https://github.com/anomalyco/blood) `0.0.28` (`clang` + `lld-li
 blood check --all-errors
 blood test
 blood build mh_cli.main -o mhb.exe
+blood build mh_tui.main -o mhb-tui.exe
 blood build mh_launcher.main -o mhb-launcher.exe
 ```
 
@@ -42,6 +44,8 @@ blood build mh_launcher.main -o mhb-launcher.exe
 .\mhb.exe browse "https://www.youtube.com/playlist?list=PLXIclLvfETS0GFbNbRpwCgh1CGwO6hLrv" --limit 10 --json
 .\mhb.exe download dQw4w9WgXcQ -f "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]" --merge-format mp4 -o "%(title)s.%(ext)s"
 .\mhb.exe download dQw4w9WgXcQ --skip-download --write-subs --write-auto-subs --sub-langs en --sub-format vtt
+.\mhb-tui.exe
+.\mhb-tui.exe --no-intro "الوايلي"
 ```
 
 ## 3-Way Extreme Gauntlet Results
@@ -65,7 +69,7 @@ Highlights (all 13 documented in [`DEEP_ANALYSIS.md`](DEEP_ANALYSIS.md)):
 - **Sequential chunk downloads:** Direct downloads stream chunks sequentially (O(1) RAM via `write_at`), unlike `mediahub-rs`'s multi-worker concurrent range downloader — visible on unthrottled large 720p+ files.
 - **Browser cookie extraction (`cookies_browser.rs`):** Firefox SQLite / Chromium Windows DPAPI `v10`/`v20` decryption is not yet ported (Netscape `cookies.txt` via `--cookies` is supported).
 - **Self-updater (`update` subcommand):** Not yet ported (external `clients_matrix.json` via `--clients-file` or cache is supported).
-- **Interactive TUI (`mh_tui`):** Not yet created.
+- **TUI thumbnails / HD Sixel:** `mhb-tui` implements all 5 tabs, splash intro, Arabic shaping/BiDi, SQ batch queue, live background YouTube worker, keyboard/mouse navigation, and `--ascii` mode, while HD Sixel thumbnail rendering is not yet ported.
 - **JS signature decipher (QuickJS):** Not ported; relies on modern InnerTube clients (`VISIONOS`, etc.) that return direct URLs.
 - **`mh_launcher`:** Currently provides manifest validation and a stub `main()` (TOML scan/list/launch wiring not yet completed).
 - **`--weak-pc` with explicit `-f`:** Like `mediahub-rs`, `--weak-pc` only biases codec preference for preset selection (`AvoidAv1`), not explicit `-f` expressions.

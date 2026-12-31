@@ -1,0 +1,159 @@
+/// Modern layered dark theme, RGB accent pulse, and glyph helpers for `mhb-tui`.
+/// Mirrors `mediahub-rs/apps/mh-tui/src/theme.rs` using `ui.tokens.PackedColor` + `tui.Style`.
+namespace mh_tui
+
+@derive(Copy)
+pub struct MhTheme {
+    pub ascii: bool
+    pub bg_canvas: ui.tokens.PackedColor
+    pub bg_panel: ui.tokens.PackedColor
+    pub bg_row_alt: ui.tokens.PackedColor
+    pub bg_elevated: ui.tokens.PackedColor
+    pub bg_selected: ui.tokens.PackedColor
+    pub border_idle: ui.tokens.PackedColor
+    pub accent: ui.tokens.PackedColor
+    pub accent_alt: ui.tokens.PackedColor
+    pub fg_primary: ui.tokens.PackedColor
+    pub fg_secondary: ui.tokens.PackedColor
+    pub fg_muted: ui.tokens.PackedColor
+    pub success: ui.tokens.PackedColor
+    pub warning: ui.tokens.PackedColor
+    pub danger: ui.tokens.PackedColor
+    pub info: ui.tokens.PackedColor
+}
+
+pub fn MhTheme.new(ascii: bool) -> MhTheme {
+    if ascii {
+        MhTheme {
+            ascii: true
+            bg_canvas: ui.tokens.PackedColor.default()
+            bg_panel: ui.tokens.PackedColor.default()
+            bg_row_alt: ui.tokens.PackedColor.default()
+            bg_elevated: ui.tokens.PackedColor.ansi(8)
+            bg_selected: ui.tokens.PackedColor.ansi(8)
+            border_idle: ui.tokens.PackedColor.ansi(8)
+            accent: ui.tokens.PackedColor.ansi(6)
+            accent_alt: ui.tokens.PackedColor.ansi(5)
+            fg_primary: ui.tokens.PackedColor.ansi(15)
+            fg_secondary: ui.tokens.PackedColor.ansi(7)
+            fg_muted: ui.tokens.PackedColor.ansi(8)
+            success: ui.tokens.PackedColor.ansi(2)
+            warning: ui.tokens.PackedColor.ansi(3)
+            danger: ui.tokens.PackedColor.ansi(1)
+            info: ui.tokens.PackedColor.ansi(6)
+        }
+    } else {
+        MhTheme {
+            ascii: false
+            bg_canvas: ui.tokens.PackedColor.rgb(11, 15, 25)
+            bg_panel: ui.tokens.PackedColor.rgb(19, 25, 38)
+            bg_row_alt: ui.tokens.PackedColor.rgb(15, 20, 31)
+            bg_elevated: ui.tokens.PackedColor.rgb(30, 41, 59)
+            bg_selected: ui.tokens.PackedColor.rgb(28, 56, 92)
+            border_idle: ui.tokens.PackedColor.rgb(45, 55, 72)
+            accent: ui.tokens.PackedColor.rgb(34, 211, 238)
+            accent_alt: ui.tokens.PackedColor.rgb(167, 139, 250)
+            fg_primary: ui.tokens.PackedColor.rgb(236, 242, 248)
+            fg_secondary: ui.tokens.PackedColor.rgb(156, 163, 175)
+            fg_muted: ui.tokens.PackedColor.rgb(100, 116, 139)
+            success: ui.tokens.PackedColor.rgb(52, 211, 153)
+            warning: ui.tokens.PackedColor.rgb(251, 191, 36)
+            danger: ui.tokens.PackedColor.rgb(251, 113, 133)
+            info: ui.tokens.PackedColor.rgb(96, 165, 250)
+        }
+    }
+}
+
+pub fn MhTheme.border_kind(t: MhTheme) -> tui.Border {
+    if t.ascii { .Single } else { .Rounded }
+}
+
+pub fn MhTheme.pill(t: MhTheme, fg: ui.tokens.PackedColor, bg: ui.tokens.PackedColor, bold: bool) -> tui.Style {
+    let _ = t
+    tui.Style { foreground: fg, background: bg, bold }
+}
+
+pub fn MhTheme.row_bg(t: MhTheme, idx: u64) -> ui.tokens.PackedColor {
+    if t.ascii { t.bg_canvas } else if idx % 2 == 0 { t.bg_canvas } else { t.bg_row_alt }
+}
+
+pub fn MhTheme.on_accent_fg(t: MhTheme) -> ui.tokens.PackedColor {
+    if t.ascii { ui.tokens.PackedColor.ansi(0) } else { t.bg_canvas }
+}
+
+pub fn MhTheme.spinner(t: MhTheme, tick: u64) -> str {
+    if t.ascii {
+        match tick % 4 {
+            0 => "|"
+            1 => "/"
+            2 => "-"
+            _ => "\\"
+        }
+    } else {
+        match tick % 10 {
+            0 => "⠋"
+            1 => "⠙"
+            2 => "⠹"
+            3 => "⠸"
+            4 => "⠼"
+            5 => "⠴"
+            6 => "⠦"
+            7 => "⠧"
+            8 => "⠇"
+            _ => "⠏"
+        }
+    }
+}
+
+pub fn MhTheme.pulse_dot(t: MhTheme, tick: u64) -> str {
+    if t.ascii {
+        if (tick / 4) % 2 == 0 { "*" } else { "o" }
+    } else {
+        match (tick / 2) % 4 {
+            0 => "●"
+            1 => "◉"
+            2 => "○"
+            _ => "◉"
+        }
+    }
+}
+
+pub fn MhTheme.brand_emblem(t: MhTheme) -> str {
+    if t.ascii { "*" } else { "◆" }
+}
+
+pub fn MhTheme.checked(t: MhTheme) -> str {
+    if t.ascii { "[x]" } else { "■" }
+}
+
+pub fn MhTheme.unchecked(t: MhTheme) -> str {
+    if t.ascii { "[ ]" } else { "□" }
+}
+
+/// Smoothly oscillates between cyan (`#22d3ee`) and violet (`#a78bfa`) for the brand emblem.
+pub fn MhTheme.pulse_color(t: MhTheme, tick: u64) -> ui.tokens.PackedColor {
+    if t.ascii { return t.accent }
+    let phase = tick % 40
+    let k: u64 = if phase < 20 { phase } else { 40 - phase }
+    let r = (34 + ((167 - 34) * k) / 20).to_u8()
+    let g = (211 - ((211 - 139) * k) / 20).to_u8()
+    let b = (238 + ((250 - 238) * k) / 20).to_u8()
+    ui.tokens.PackedColor.rgb(r, g, b)
+}
+
+/// Builds a matching `tui.Theme` so `tui` built-in focus rings and widgets harmonize with `MhTheme`.
+pub fn MhTheme.to_tui_theme(t: MhTheme) -> tui.Theme {
+    let base = tui.Theme.dark(if t.ascii { .C16 } else { .Truecolor })
+    tui.Theme {
+        base: t.bg_canvas
+        raised: t.bg_panel
+        sunken: t.bg_canvas
+        selected: t.bg_selected
+        border: t.border_idle
+        text: tui.InkPen { foreground: t.fg_primary, attributes: 0 }
+        quiet: tui.InkPen { foreground: t.fg_muted, attributes: 0 }
+        title: tui.InkPen { foreground: t.accent, attributes: ui.tokens.ATTR_BOLD }
+        accent: tui.InkPen { foreground: t.accent, attributes: ui.tokens.ATTR_BOLD }
+        ..base
+    }
+}
